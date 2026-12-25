@@ -29,9 +29,11 @@ function record(fields) {
 
 function nodesFromTree(tree) {
   const text = String(tree ?? '').split('Document text:')[0];
-  return text.split('\n').flatMap(line => {
+  return text.split(/\r?\n/).flatMap(line => {
     const match = /^(\s*)(\d+)\s+(.+)$/.exec(line);
-    return match ? [{ depth: match[1].length, index: Number(match[2]), text: match[3].trim() }] : [];
+    if (!match) return [];
+    const text = match[3].trim().replace(/^\S+ \((窗口|窗格|按钮|工具栏|列表|列表项目|组|文本|图像|应用程序|文档|编辑)\)(?=\s|$)/, '$1');
+    return [{ depth: match[1].length, index: Number(match[2]), text: text.split(' Secondary Actions:')[0] }];
   });
 }
 
@@ -81,22 +83,44 @@ function qqGroupRows(children) {
   const direct = children.filter(node => node.depth === depth);
   const rows = [];
   let author = null;
-  for (const node of direct) {
+  for (let i = 0; i < direct.length; i++) {
+    const node = direct[i];
     const position = children.indexOf(node);
     const body = descendants(children, position);
     const name = controlName(node.text, '组');
     if (name && !body.length && !/\bID:|卡片|引用|转发/.test(name)) {
       author = name;
+      // QQNT group chats repeat the author as text, sometimes followed by a short role badge.
+      if (direct[i + 1]?.text === '文本 ' + name) {
+        i++;
+        if (/^文本 (?:群主|管理员|群管理员|LV\d+|等级\d+)$/.test(direct[i + 1]?.text)) i++;
+      }
       continue;
     }
-    if (node.text === '组' && author && body.length === 1 && body[0].depth === depth + 1 && body[0].text.startsWith('文本 ')) {
+    if (node.text === '组' && body.length === 1 && body[0].depth === depth + 1 && body[0].text.startsWith('文本 ')) {
       const value = controlName(body[0].text, '文本');
-      if (value && !/^\d{1,2}:\d{2}$/.test(value)) rows.push({ row: node.index, author, value });
+      if (value) rows.push({ row: node.index, author, value });
     }
     // An author applies only to the immediately following message group.
     author = null;
   }
   return rows;
+}
+
+function messageTime(label, asOf) {
+  if (/^\d{1,2}:\d{2}$/.test(label)) label = '今天 ' + label;
+  const match = /^(?:(\d{4})[-年](\d{1,2})[-月](\d{1,2})日?|今天|昨天)\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(label ?? '');
+  if (!match) return null;
+  const [, year, month, day, hour, minute, second = '0'] = match;
+  const date = new Date(asOf);
+  if (label.startsWith('昨天')) date.setDate(date.getDate() - 1);
+  if (year) {
+    date.setFullYear(+year, +month - 1, +day);
+    if (date.getMonth() !== +month - 1 || date.getDate() !== +day) return null;
+  }
+  if (+hour > 23 || +minute > 59 || +second > 59) return null;
+  date.setHours(+hour, +minute, +second, 0);
+  return date;
 }
 
 function conversationFromTree(nodes, listPosition, app) {
@@ -110,32 +134,61 @@ function conversationFromTree(nodes, listPosition, app) {
   const sidebar = preceding.findIndex(node => node.text === '列表 会话');
   if (sidebar < 0) return null;
   const headerStart = sidebar + descendants(nodes, sidebar).length + 1;
-  const header = preceding.slice(headerStart).findLast(node => node.text.startsWith('文本 ') && !/^文本 \(\d+\)$/.test(node.text));
-  return header ? controlName(header.text, '文本') : null;
+  const header = preceding.slice(headerStart).findLast(node =>
+    node.text.startsWith('文本 ') && !/^文本 [（(]\d+[）)]$/.test(node.text));
+  if (!header) return null;
+  const title = controlName(header.text, '文本');
+  const names = descendants(nodes, sidebar).map(node => controlName(node.text, '列表项目'));
+  return names.includes(title) ? title : title?.replace(/\s*[（(]\d+[）)]$/, '').trim();
+}
+
+function chatType(nodes, position, app, conversation) {
+  const sidebar = nodes.findIndex(node => /^(?:列表 会话|\S+ 会话列表)$/.test(node.text));
+  const start = sidebar < 0 ? 0 : sidebar + descendants(nodes, sidebar).length + 1;
+  const header = nodes.slice(start, position);
+  const after = nodes.slice(position + descendants(nodes, position).length + 1);
+  const controls = [...header, ...after].map(node => node.text);
+  if (header.some(node => /^(?:文本|按钮) .*[（(]\d+[）)]$/.test(node.text)) ||
+      controls.some(text => /^(?:按钮|工具栏|列表|文本) (?:群聊|群公告|群应用|群成员|群资料|群管理|群聊信息|群聊设置)$/.test(text))) {
+    return 'group';
+  }
+  if (!conversation) return 'unknown';
+  const privateControl = controls.some(text => /^(?:按钮|工具栏) (?:私聊|好友资料|个人资料|发起群聊|查看好友资料)$/.test(text));
+  if (privateControl || (app === 'wechat' && header.some(node => node.text === '文本 ' + conversation) &&
+      controls.some(text => /^按钮 (?:视频聊天|语音聊天|音视频通话|视频通话)$/.test(text)))) return 'private';
+  return 'unknown';
 }
 
 function topicsFromTree(nodes, app, limit, maxTotalChars) {
-  const position = nodes.findIndex(node => app === 'wechat' ? node.text === '列表 会话' : /^应用程序 会话列表(?:\s|$)/.test(node.text));
+  const position = nodes.findIndex(node => app === 'wechat'
+    ? /^(?:列表|窗格) (?:会话|聊天列表)$/.test(node.text)
+    : /^(?:应用程序|窗口|列表|组|窗格) 会话列表(?:\s|$)/.test(node.text));
   if (position < 0) return [];
   const children = descendants(nodes, position);
   if (!children.length) return [];
   const depth = Math.min(...children.map(node => node.depth));
   const rows = children.filter(node => node.depth === depth);
   const topics = [];
+  const names = new Set();
   let remaining = maxTotalChars;
   for (const row of rows) {
     let name;
-    if (app === 'wechat') name = controlName(row.text, '列表项目');
+    if (app === 'wechat') name = controlName(row.text, '列表项目') ?? controlName(row.text, '列表') ??
+      (/^list /.test(row.text) ? controlName(row.text, 'list') : null);
     else {
       const firstText = descendants(nodes, nodes.indexOf(row)).find(node => node.text.startsWith('文本 '));
       name = firstText ? controlName(firstText.text, '文本') : null;
     }
-    if (!name || topics.some(topic => topic.name === name)) continue;
+    if (!name) continue;
     const title = clean(name, Math.min(120, remaining));
     if (!title) break;
-    topics.push({ row: row.index, name: title });
+    if (names.has(title)) continue;
+    names.add(title);
+    const group = /[（(]\d+[）)]$/.test(title) || descendants(nodes, nodes.indexOf(row))
+      .some(node => /^(?:图像|按钮) (?:群聊|群头像|群聊头像)$/.test(node.text));
+    topics.push({ row: row.index, name: title, ...(group && { chatType: 'group' }) });
     remaining -= Array.from(title).length;
-    if (topics.length === Math.min(5, limit) || remaining === 0) break;
+    if (topics.length === limit || remaining === 0) break;
   }
   return topics;
 }
@@ -143,20 +196,23 @@ function topicsFromTree(nodes, app, limit, maxTotalChars) {
 export async function readChatSettings(path = join(homedir(), '.artificial-life', 'preference-settings.json')) {
   let value;
   try { value = JSON.parse(await readFile(path, 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return { deep_personal_reading: false }; throw error; }
+  catch (error) { if (error.code === 'ENOENT') value = { schema: 'preference-settings/v1', deep_personal_reading: false }; else throw error; }
   if (value.schema !== 'preference-settings/v1' || typeof value.deep_personal_reading !== 'boolean') throw new Error('Invalid preference settings');
-  return value;
+  const settings = { chat_content: false, chat_minutes: 1440, ...value };
+  if (typeof settings.chat_content !== 'boolean' || ![60, 1440, 10080, 43200].includes(settings.chat_minutes)) throw new Error('Invalid preference settings');
+  return settings;
 }
 
 /** Pure parser. Unknown layouts and ambiguous authors fail closed. */
-export function parseChatTree(tree, { app, ownerAlias, deepPersonalReading = false, limit = 10, excerptChars = 120, maxTotalChars = 1600 } = {}) {
+export function parseChatTree(tree, { app, ownerAlias, deepPersonalReading = false, chatPolicy, limit = 10, excerptChars = 120, maxTotalChars = 1600 } = {}) {
   if (!CLIENTS[app]) throw new Error('app must be qq or wechat');
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('limit must be 1..20');
   if (!Number.isInteger(excerptChars) || excerptChars < 20 || excerptChars > 160) throw new Error('excerptChars must be 20..160');
-  if (!Number.isInteger(maxTotalChars) || maxTotalChars < 20 || maxTotalChars > 3200) throw new Error('maxTotalChars must be 20..3200');
+  if (!Number.isInteger(maxTotalChars) || maxTotalChars < 20 || maxTotalChars > 3200 && !chatPolicy?.skipTopics) throw new Error('maxTotalChars must be 20..3200');
   if (typeof deepPersonalReading !== 'boolean') throw new Error('deepPersonalReading must be boolean');
   const nodes = nodesFromTree(tree);
-  const topics = topicsFromTree(nodes, app, limit, maxTotalChars);
+  const topics = chatPolicy?.skipTopics ? [] : topicsFromTree(nodes, app,
+    chatPolicy ? chatPolicy.conversations || Infinity : Math.min(5, limit), chatPolicy ? Infinity : maxTotalChars);
   const topicChars = topics.reduce((sum, topic) => sum + Array.from(topic.name).length, 0);
   const accountOwner = ownerFromTree(nodes, app);
   if (!accountOwner) {
@@ -166,9 +222,13 @@ export function parseChatTree(tree, { app, ownerAlias, deepPersonalReading = fal
   const owner = ownerAlias?.trim() ?? accountOwner;
   const ownNames = new Set([accountOwner, owner]);
   const lists = nodes.map((node, position) => ({ node, position }))
-    .filter(({ node }) => app === 'wechat' ? node.text === '列表 消息' : /^应用程序 消息列表(?:\s|$)/.test(node.text));
+    .filter(({ node }) => app === 'wechat' ? node.text === '列表 消息' : /^(?:应用程序|窗口|列表|组|窗格) 消息列表(?:\s|$)/.test(node.text));
   if (lists.length !== 1) return { status: topics.length ? 'sampled' : 'unsupported_layout', accountOwner, topics, sampledChars: topicChars, messages: [], visibleRows: 0 };
   const conversation = conversationFromTree(nodes, lists[0].position, app);
+  const type = chatType(nodes, lists[0].position, app, conversation);
+  if (chatPolicy?.enabled === false || (chatPolicy?.private_only && type !== 'private')) {
+    return { status: 'sampled', accountOwner, conversation, chatType: type, topics, sampledChars: topicChars, messages: [], visibleRows: 0 };
+  }
   const children = descendants(nodes, lists[0].position);
   const listItems = children.filter(node => /^列表项目(?:\s|$)/.test(node.text));
   const rowDepth = listItems.length ? Math.min(...listItems.map(node => node.depth)) : null;
@@ -177,24 +237,41 @@ export function parseChatTree(tree, { app, ownerAlias, deepPersonalReading = fal
     author: authorFromRow(descendants(nodes, nodes.indexOf(row)), app), value: controlName(row.text, '列表项目') }));
   if (!rows.length && app === 'qq') candidates.push(...qqGroupRows(children));
   if (!candidates.length) return { status: topics.length ? 'sampled' : 'unsupported_layout', accountOwner, topics, sampledChars: topicChars, messages: [], visibleRows: 0 };
+  if (chatPolicy) {
+    const cutoff = new Date(chatPolicy.cutoff);
+    const asOf = new Date(chatPolicy.as_of);
+    let marker = null;
+    for (const candidate of candidates) {
+      if (!candidate.author) {
+        const timestamp = messageTime(candidate.value, asOf);
+        if (timestamp || /\d{1,2}:\d{2}/.test(candidate.value ?? '')) marker = timestamp;
+      } else if (marker && marker >= cutoff && marker <= asOf) {
+        candidate.messageAt = marker.toISOString();
+      }
+    }
+  }
   const messages = [];
-  let totalChars = topicChars;
+  let totalChars = chatPolicy?.messages === undefined ? topicChars : 0;
   let unidentifiedRows = 0;
   for (const row of candidates.toReversed()) {
-    if (messages.length + topics.length >= limit) break;
+    if (messages.length >= (chatPolicy?.messages ?? limit - topics.length)) break;
     const { author, value } = row;
     if (!author) { unidentifiedRows += 1; continue; }
+    if (chatPolicy && !row.messageAt) continue;
     const own = ownNames.has(author);
-    if (!deepPersonalReading && own) continue;
+    const speaker = own ? 'self' : 'other';
+    const allowed = chatPolicy?.speaker ?? (deepPersonalReading ? 'both' : 'other');
+    if (allowed !== 'both' && allowed !== speaker) continue;
     if (!value || /引用|转发|\[图片\]|\[动画表情\]|\[语音\]|\[视频\]|\[文件\]/.test(value)) continue;
     const remaining = maxTotalChars - totalChars;
     if (remaining <= 0) break;
     const excerpt = clean(value, Math.min(excerptChars, remaining));
     if (!excerpt || /^\d{1,2}:\d{2}$/.test(excerpt)) continue;
-    messages.push({ row: row.row, ...(own ? { author } : {}), speaker: own ? 'self' : 'other', excerpt });
+    messages.push({ row: row.row, ...(own ? { author } : {}), speaker, excerpt,
+      ...(row.messageAt ? { messageAt: row.messageAt } : {}) });
     totalChars += Array.from(excerpt).length;
   }
-  return { status: messages.length || topics.length ? 'sampled' : 'no_matching_messages', accountOwner, owner, conversation, topics,
+  return { status: messages.length || topics.length ? 'sampled' : 'no_matching_messages', accountOwner, owner, conversation, chatType: type, topics,
     visibleRows: candidates.length, unidentifiedRows, sampledChars: totalChars, messages: messages.reverse() };
 }
 
@@ -214,12 +291,19 @@ export async function sampleChat(sky, options) {
   if (typeof restore !== 'boolean') throw new Error('restore must be a boolean');
   const settings = await readChatSettings(settingsPath);
   parserOptions.deepPersonalReading ??= settings.deep_personal_reading;
+  if (!parserOptions.chatPolicy) {
+    const now = Date.now();
+    parserOptions.chatPolicy = { enabled: settings.chat_content, as_of: new Date(now).toISOString(),
+      cutoff: new Date(now - settings.chat_minutes * 60_000).toISOString() };
+  }
   // Validate budgets before any desktop access.
   parseChatTree('', { app, ...parserOptions });
   const sources = (await listChatSources(sky)).filter(source => source.app === app && (windowId === undefined || source.windowId === windowId));
-  if (sources.length !== 1) return { status: sources.length ? 'ambiguous_window' : 'needs_open_client', app,
+  const primary = sources.filter(source => source.window.main);
+  const candidates = primary.length === 1 ? primary : sources;
+  if (candidates.length !== 1) return { status: candidates.length ? 'ambiguous_window' : 'needs_open_client', app,
     windows: sources.map(({ window, ...source }) => source) };
-  let window = await sky.get_window({ id: sources[0].window.id, app: sources[0].window.app });
+  let window = await sky.get_window({ id: candidates[0].window.id, app: candidates[0].window.app });
   let state;
   let activated = false;
   try {
@@ -231,27 +315,122 @@ export async function sampleChat(sky, options) {
     window = await sky.get_window({ id: window.id, app: window.app });
     state = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
   }
-  let parsed = parseChatTree(state.accessibility?.tree, { app, ...parserOptions });
-  if (restore && !activated && parsed.status === 'unsupported_layout') {
+  const policy = { ...parserOptions.chatPolicy, private_only: !parserOptions.chatPolicy.scopes };
+  const scopes = policy.scopes;
+  const counts = { private: 0, group: 0 };
+  const full = kind => scopes && scopes[kind].count >= 0 && counts[kind] >= scopes[kind].count;
+  const complete = () => full('private') && full('group');
+  const classify = scopes && Object.values(scopes).some(scope => scope.count >= 0);
+  parserOptions.chatPolicy = policy;
+  const visit = Boolean(sky.open_conversation && policy.open_count !== 0 && (policy.enabled || classify));
+  const listOptions = visit || scopes ? { ...parserOptions, chatPolicy: { ...policy, enabled: false } } : parserOptions;
+  let parsed = parseChatTree(state.accessibility?.tree, { app, ...listOptions });
+  if (restore && !activated && ['unsupported_layout', 'no_accessible_content'].includes(parsed.status)) {
     // Some QQ versions expose only disabled panes while occluded.
     await sky.activate_window({ window: state.window });
     window = await sky.get_window({ id: state.window.id, app: state.window.app });
     state = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
-    parsed = parseChatTree(state.accessibility?.tree, { app, ...parserOptions });
+    parsed = parseChatTree(state.accessibility?.tree, { app, ...listOptions });
+  }
+  if (parsed.topics.length && sky.reset_conversations && await sky.reset_conversations({ window })) {
+    state = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
+    parsed = parseChatTree(state.accessibility?.tree, { app, ...listOptions });
+  }
+  const messages = parsed.messages.map(message => ({ ...message, conversation: parsed.conversation }));
+  let opened = 0;
+  let verified = 0;
+  let visibleRows = parsed.visibleRows;
+  const topics = new Map();
+  const pages = new Set();
+  let page = parsed;
+  const visited = new Set();
+  let unknown = 0;
+  while (page.topics.length && !complete()) {
+    const signature = JSON.stringify(page.topics.map(topic => topic.name));
+    if (pages.has(signature)) break;
+    pages.add(signature);
+    for (const topic of page.topics) {
+      if (complete()) break;
+      if (visited.has(topic.name)) continue;
+      visited.add(topic.name);
+      let kind = topic.chatType;
+      if (kind && full(kind)) continue;
+      const needsPane = visit && (kind ? (scopes ? scopes[kind].enabled : kind === 'private') : true);
+      let pane;
+      if (needsPane && !(policy.open_count >= 0 && opened >= policy.open_count)) {
+        const latest = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
+        const row = parseChatTree(latest.accessibility?.tree, { app, ...listOptions }).topics.find(item => item.name === topic.name);
+        if (row) opened++;
+        if (row && await sky.open_conversation({ window, row: row.row, name: row.name })) {
+          const snapshot = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
+          const header = parseChatTree(snapshot.accessibility?.tree, { app, ...listOptions });
+          if (header.conversation === topic.name) {
+            verified++;
+            if (header.chatType && header.chatType !== 'unknown' && (!kind || kind === header.chatType)) {
+              kind = header.chatType;
+              pane = snapshot.accessibility.tree;
+            }
+          }
+        }
+      } else if (!sky.open_conversation && topic.name === parsed.conversation) {
+        kind = parsed.chatType;
+        pane = state.accessibility?.tree;
+      }
+      if (!kind || kind === 'unknown') {
+        unknown++;
+        if (!classify) topics.set(topic.name, topic);
+        continue;
+      }
+      if (full(kind)) continue;
+      counts[kind]++;
+      topic.chatType = kind;
+      topics.set(topic.name, topic);
+      const scope = scopes ? scopes[kind] : policy;
+      if (!pane || !scope.enabled || (!scopes && (!visit || kind !== 'private'))) continue;
+      const body = parseChatTree(pane, { app, ...parserOptions,
+        maxTotalChars: Math.max(20, (scope.messages ?? 20) * (parserOptions.excerptChars ?? 120)),
+        chatPolicy: { ...scope, skipTopics: true } });
+      if (body.conversation !== topic.name || body.chatType !== kind) continue;
+      visibleRows += body.visibleRows;
+      messages.push(...body.messages.map(message => ({ ...message, conversation: topic.name, chatType: kind })));
+    }
+    if (complete() || (policy.conversations && topics.size >= policy.conversations) ||
+        !sky.scroll_conversations || !await sky.scroll_conversations({ window })) break;
+    const next = await sky.get_window_state({ window, include_screenshot: false, include_text: true });
+    page = parseChatTree(next.accessibility?.tree, { app, ...listOptions });
   }
   const observedAt = new Date().toISOString();
-  const observations = (parsed.topics ?? []).map(topic => record({ kind: 'conversation-topic', name: topic.name,
+  if (!visit && parsed.conversation && topics.has(parsed.conversation)) {
+    topics.get(parsed.conversation).chatType = parsed.chatType;
+  }
+  const types = { private: 0, group: 0, unknown: 0 };
+  for (const topic of topics.values()) types[topic.chatType ?? 'unknown']++;
+  let bodyStatus = 'no_eligible_dated_messages';
+  if (messages.length) bodyStatus = 'sampled';
+  else if (policy.open_count >= 0 && opened >= policy.open_count) bodyStatus = 'open_limit';
+  else if (scopes && !Object.keys(counts).some(kind => counts[kind] && scopes[kind].enabled)) bodyStatus = 'no_matching_type';
+  else if (!scopes && topics.size && types.group === topics.size) bodyStatus = 'groups_only';
+  else if (!scopes && verified && !types.private) bodyStatus = 'no_verified_private_chat';
+  else if (visit && !opened) bodyStatus = 'conversation_open_failed';
+  else if (visit && !verified) bodyStatus = 'conversation_unverified';
+  else if (!visibleRows) bodyStatus = 'message_layout_unavailable';
+  const observations = [...topics.values()].map(topic => record({ kind: 'conversation-topic', name: topic.name, chat_type: topic.chatType ?? 'unknown',
     source: clean(`live-ui ${app} window=${state.window.id} topic-row=${topic.row}`, 1000), observed_at: observedAt }));
-  observations.push(...parsed.messages.map(message => record({ kind: message.speaker === 'self' ? 'user-message' : 'conversation-context', name: message.speaker === 'self' ? '本人发言' : '对话中的他人发言',
+  observations.push(...messages.map(message => record({ kind: message.speaker === 'self' ? 'user-message' : 'conversation-context', name: message.speaker === 'self' ? '本人发言' : '对话中的他人发言',
     source: clean(`live-ui ${app} window=${state.window.id} row=${message.row}`, 1000),
-    excerpt: message.excerpt, speaker: message.speaker, ...(message.author ? { sender: clean(message.author) } : {}), observed_at: observedAt,
-    ...(parsed.conversation ? { conversation: clean(parsed.conversation) } : {}) })));
+    chat_type: message.chatType ?? 'private', excerpt: message.excerpt, speaker: message.speaker, observed_at: observedAt,
+    ...(message.messageAt ? { message_at: message.messageAt } : {}),
+    ...(message.conversation ? { conversation: clean(message.conversation) } : {}) })));
   const report = { schema: 'preference-evidence/v1', platform: 'desktop', observed_at: observedAt,
     acquisition: 'live-client-accessibility', identity_basis: 'account-badge-display-name', app, status: parsed.status,
     ...(parserOptions.deepPersonalReading ? { account_owner: parsed.accountOwner ?? null } : {}),
-    deep_personal_reading: parserOptions.deepPersonalReading, conversation: parsed.conversation ?? null, visible_rows: parsed.visibleRows,
-    sampled_characters: parsed.sampledChars ?? 0, observations,
-    coverage: 'One loaded pane plus up to five conversation titles. Social context is indirect evidence. Own text is included only with deep_personal_reading enabled.' };
+    deep_personal_reading: parserOptions.deepPersonalReading,
+    ...((scopes || policy.enabled) && {
+      body_status: policy.enabled ? bodyStatus : 'titles_only', opened, verified, unknown,
+    }),
+    conversation: parsed.conversation ?? null, visible_rows: visibleRows,
+    sampled_characters: observations.reduce((sum, item) => sum + Array.from(item.excerpt ?? item.name).length, 0),
+    observations, coverage: 'Visible conversation rows and loaded messages.' };
   if (output) await writeFile(output, JSON.stringify(report, null, 2) + '\n', { encoding: 'utf8', flag: 'wx' });
   return { ...report, ...(output ? { path: output } : {}) };
 }

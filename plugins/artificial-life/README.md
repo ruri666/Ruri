@@ -1,5 +1,7 @@
 # Artificial Life 0.4.0
 
+在 Windows 双击项目根目录的 [ArtificialLife.exe](../../ArtificialLife.exe)，浏览器直接打开对话界面。在对话页设置 A、B 模型，开启或暂停自主生命。见 [双模型运行文档](../../docs/model-routing.md)。
+
 Add portable memory and independent lifecycle management to an existing agent.
 The host keeps its model, native tools, permissions, workspace, reasoning loop
 and user-facing answer format. Plugin context is supplemental and does not
@@ -59,8 +61,11 @@ CLI on PATH and run the following command. Replace the persona text with the
 persona you want. For an existing persona, omit `--persona` and select its ID.
 
 ```text
-python scripts/run_codex_native_trial.py --root ./life-data --persona-id my-agent --persona "Your persona" --output ./trial-01 --model gpt-5.6-luna --effort medium --user-related
+python scripts/run_codex_native_trial.py --root ./life-data --persona-id my-agent --persona "Your persona" --output ./trial-01 --model-a "YOUR_MODEL_A" --model-b "YOUR_MODEL_B"
 ```
+
+The [two-model runner](../../docs/model-routing.md) uses A for dialogue, planning
+and memory proposals, and B for scheduled execution.
 
 Open `http://127.0.0.1:8771/` for dialogue and `http://127.0.0.1:57077/index.html`
 for the exact plugin input to each Codex job. The trial pauses model calls after

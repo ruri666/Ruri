@@ -149,7 +149,7 @@ class ActivityManager:
         self.memory_root = Path(memory_root)
         self.clock = clock or SystemClock()
         self.raw = raw_memory or RawMemory(self.memory_root)
-        self.store = TextTreeStore(self.memory_root / "activity_memory.md", "activity", "Activity Memory")
+        self.store = TextTreeStore(self.memory_root / "trees/activity.md", "activity", "Activity Memory")
         self.tree = self.store.load()
 
     def _save(self) -> None:
@@ -345,6 +345,7 @@ class ActivityManager:
             role="agent",
             text=text,
             activity_id=activity.activity_id,
+            metadata={"segment_id": activity.execution_segments[-1].segment_id} if activity.execution_segments else {},
         )
         if activity.raw_pointer is None:
             activity.raw_pointer = RawPointer("agent", record.record_id, record.record_id, activity_id=activity.activity_id)

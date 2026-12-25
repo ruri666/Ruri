@@ -1,7 +1,7 @@
 """Collect local software and setting clues and save reviewed user preferences."""
 
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -60,11 +60,25 @@ def software_observation(name, source):
     return {"id": f"software-{identifier}", "kind": "software", "name": name, "source": source}
 
 
-def scan_software():
+def scan_software(days=0):
     import winreg
 
     observations = {}
     warnings = []
+    since = (datetime.now() - timedelta(days=days)).strftime('%Y%m%d')
+    today = datetime.now().strftime('%Y%m%d')
+    msi_dates = {}
+    if days:
+        from xml.etree import ElementTree
+        query = f"*[System[Provider[@Name='MsiInstaller'] and EventID=1033 and TimeCreated[timediff(@SystemTime)<={days * 86400000}]]]"
+        log = subprocess.check_output(['wevtutil', 'qe', 'Application', '/q:' + query, '/f:xml', '/e:Events', '/rd:true'],
+                                      encoding='utf-8', errors='replace', timeout=15,
+                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        for event in ElementTree.fromstring(re.sub(r' xmlns="[^"]+"', '', log)).findall('Event'):
+            data = event.findall('EventData/Data')
+            if len(data) >= 4 and data[3].text == '0':
+                date = event.find('System/TimeCreated').get('SystemTime')[:10].replace('-', '')
+                msi_dates.setdefault(data[0].text, date)
     uninstall = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
     for hive, label in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
@@ -75,8 +89,15 @@ def scan_software():
                         try:
                             with winreg.OpenKey(root, winreg.EnumKey(root, index)) as app:
                                 name, _ = winreg.QueryValueEx(app, "DisplayName")
+                                if days:
+                                    values = dict(winreg.EnumValue(app, i)[:2] for i in range(winreg.QueryInfoKey(app)[1]))
+                                    date = msi_dates.get(name, '') if values.get('WindowsInstaller') else str(values.get('InstallDate', ''))
+                                    if not re.fullmatch(r'\d{8}', date) or not since <= date <= today:
+                                        continue
                             item = software_observation(name, source)
                             if item:
+                                if days:
+                                    item['installed_at'] = date
                                 observations[item["id"]] = item
                         except OSError:
                             continue
@@ -84,6 +105,9 @@ def scan_software():
                 continue
             except OSError:
                 warnings.append(f"Cannot read {source} view {view}.")
+
+    if days:
+        return {"software": sorted(observations.values(), key=lambda item: item['installed_at'], reverse=True), "warnings": warnings}
 
     # Resolve redirected per-user shell folders without opening shortcut targets.
     folders = {}
@@ -118,7 +142,7 @@ def scan_software():
     return {"software": sorted(observations.values(), key=lambda item: (item["name"].casefold(), item["source"])), "warnings": sorted(set(warnings))}
 
 
-def scan():
+def scan(*, include_software=True):
     if sys.platform != "win32":
         raise ValueError("Settings collection requires a local Windows session.")
     import winreg
@@ -143,7 +167,10 @@ def scan():
         except OSError:
             pass
         observations.append({"id": source, "setting": f"HKCU\\{key_path}::{name}", "value": value})
-    return {"observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "settings": observations, **scan_software()}
+    result = {"observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "settings": observations}
+    if include_software:
+        result.update(scan_software())
+    return result
 
 
 def preferences_from_stdin():
@@ -173,7 +200,7 @@ def target_file(workspace):
     if not root.is_absolute():
         raise ValueError("Provide an absolute workspace path.")
     root = root.resolve(strict=True)
-    path = root / "memory" / "user_core_memory.md"
+    path = root / "memory" / "core/user.md"
     if path.resolve(strict=True) != path or not path.is_file():
         raise ValueError("Expected an existing user core memory inside the selected workspace.")
     return path
@@ -233,9 +260,9 @@ def write_reviewed(path, original, replacement):
 
 
 @contextmanager
-def workspace_writer(root):
+def workspace_writer(root, lock_name=".writer.lock"):
     """Use the same OS lease as Artificial Life's RootLease in standalone mode."""
-    with (root / ".writer.lock").open("a+b") as handle:
+    with (root / lock_name).open("a+b") as handle:
         handle.seek(0, 2)
         if not handle.tell():
             handle.write(b"0")
@@ -264,6 +291,8 @@ def main():
     settings_parser = commands.add_parser('settings', help='View or change shared desktop/phone collection settings')
     settings_parser.add_argument('--deep-personal-reading', choices=('on', 'off'))
     settings_parser.add_argument('--settings')
+    settings_parser.add_argument('--open', action='store_true', help='Open the local settings page')
+    settings_parser.add_argument('--port', type=int, default=8767)
     for command in ("preview", "save"):
         subparser = commands.add_parser(command)
         target = subparser.add_mutually_exclusive_group(required=True)
@@ -283,6 +312,11 @@ def main():
     if args.command == 'workflow':
         return workflow_command(args)
     if args.command == 'settings':
+        if args.open:
+            if args.deep_personal_reading is not None:
+                raise ValueError('Use the page or the CLI to change settings in one operation.')
+            from settings_ui import serve_settings
+            return serve_settings(args.settings, port=args.port)
         value = read_settings(args.settings) if args.deep_personal_reading is None else update_settings(args.deep_personal_reading == 'on', args.settings)
         return {'path': str(settings_path(args.settings).resolve()), **value}
 
@@ -332,7 +366,7 @@ def main():
         prefix = "".join(lines[:end])
         suffix = "".join(lines[end:])
         updated = prefix + newline * (1 if prefix.endswith(newline) else 2) + block + newline * (2 if suffix else 1) + suffix
-        with workspace_writer(path.parent.parent):
+        with workspace_writer(path.parents[2]):
             write_reviewed(path, original, updated.encode("utf-8"))
         result["saved"] = True
     return result

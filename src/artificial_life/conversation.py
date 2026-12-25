@@ -28,7 +28,7 @@ class ConversationMemory:
         self.clock = clock or SystemClock()
         self.raw = raw_memory or RawMemory(self.root)
         self.provider = provider or MockLLMProvider()
-        self.store = TextTreeStore(self.root / "conversation_memory.md", "conversation", "Conversation Memory")
+        self.store = TextTreeStore(self.root / "trees/conversation.md", "conversation", "Conversation Memory")
         self.tree = self.store.load()
 
     def append_user(

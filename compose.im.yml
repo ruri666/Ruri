@@ -1,0 +1,18 @@
+name: artificial-life-im
+services:
+  qq:
+    image: ${LIFE_NAPCAT_IMAGE:?Set LIFE_NAPCAT_IMAGE to the locally installed NapCat image}
+    container_name: artificial-life-napcat
+    restart: unless-stopped
+    environment:
+      MODE: ''
+    ports:
+      - '127.0.0.1:6100:6099'
+      - '127.0.0.1:3011:3000'
+    volumes:
+      - type: bind
+        source: ${LIFE_IM_DIRECTORY:?Set LIFE_IM_DIRECTORY}/napcat/config
+        target: /app/napcat/config
+      - type: bind
+        source: ${LIFE_IM_DIRECTORY:?Set LIFE_IM_DIRECTORY}/napcat/qq
+        target: /app/.config/QQ

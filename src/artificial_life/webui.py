@@ -7,24 +7,38 @@ and grouped deliverables.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import re
 from dataclasses import dataclass
 from datetime import timedelta
+from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from .plugin import PluginService, TOOLS, load_agent
 from .lease import RootLease
 from .persistent_agent import PersistentLifeAgent
-from .personas import PersonaManager
+from .personas import PersonaManager, legacy_work, work_article
 from .runner import HeartbeatRunner, RunnerConfig
+from .speech import LocalSpeech, speech_segments
+from .storage import atomic_write_json, atomic_write_text, read_json
+from .memory_review import TOPICS, memory_path, rollout
+from .exploration import settings
 
 
 MAX_REQUEST_BYTES = 512 * 1024
+MEMORY_FILES = {
+    "core/user.md": "用户核心记忆",
+    "core/self.md": "角色核心记忆",
+    "trees/conversation.md": "对话记忆",
+    "trees/activity.md": "活动记忆",
+    "trees/temporal.md": "时间记忆",
+    "metadata/core_before_migration.md": "迁移前的核心记忆",
+}
 
 
 @dataclass(frozen=True)
@@ -69,6 +83,10 @@ class AgentWebUIServer(ThreadingHTTPServer):
         self.persona_manager = persona_manager
         self.lifecycle = lifecycle
         self.host = host
+        self.configure_models = None
+        self.model_options = None
+        self.preferences_url = ""
+        self.speech = LocalSpeech()
 
     def start_runner(self) -> None:
         if not self.config.auto_heartbeat or self.runner is not None:
@@ -108,6 +126,9 @@ class AgentWebUIServer(ThreadingHTTPServer):
                 mode = self.lifecycle.state.get("mode", "continuous")
                 self.lifecycle = Lifecycle(self.tools, self.host, interval=self.lifecycle.interval, mode=mode)
                 self.tools.lifecycle = self.lifecycle
+                if self.configure_models:
+                    self.tools.lifecycle_control("pause")
+                    self.tools.dialogue_control("resume")
                 self.lifecycle.start()
             self.start_runner()
             self.persona_manager.set_active_persona_id(persona_id)
@@ -119,10 +140,6 @@ class AgentWebUIServer(ThreadingHTTPServer):
         profile = self.persona_manager.update_persona(persona_id, definition, name)
         if persona_id == self.persona_manager.get_active_persona_id():
             with self.agent_lock:
-                core_sections = self.agent.core.read()
-                core_sections["Identity"] = definition
-                core_sections["Persona"] = definition
-                self.agent.core.write(core_sections)
                 from dataclasses import replace
                 self.agent.runtime.config = replace(self.agent.runtime.config, persona=definition)
         return profile
@@ -155,6 +172,9 @@ class AgentWebUIServer(ThreadingHTTPServer):
                 mode = self.lifecycle.state.get("mode", "continuous")
                 self.lifecycle = Lifecycle(self.tools, self.host, interval=self.lifecycle.interval, mode=mode)
                 self.tools.lifecycle = self.lifecycle
+                if self.configure_models:
+                    self.tools.lifecycle_control("pause")
+                    self.tools.dialogue_control("resume")
                 self.lifecycle.start()
             self.start_runner()
         return profile
@@ -184,7 +204,12 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            self._send_html(WEB_UI_HTML.replace("__TITLE__", self.app_server.config.title))
+            page = WEB_UI_HTML.replace("__TITLE__", self.app_server.config.title)
+            page = page.replace("__LIFE_CONTROLS__", "" if self.app_server.configure_models else "hidden")
+            self._send_html(page.replace("__PREFERENCES_URL__", self.app_server.preferences_url))
+            return
+        if parsed.path == "/api/models" and self.app_server.model_options:
+            self._send_json(self.app_server.model_options())
             return
         if parsed.path == "/api/personas":
             if not self.app_server.persona_manager:
@@ -213,7 +238,8 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
             if not target.is_relative_to(workspace / "works") or not target.is_file():
                 self._send_json({"error": "file not found"}, status=HTTPStatus.NOT_FOUND)
                 return
-            content = target.read_text(encoding="utf-8", errors="replace")
+            source = legacy_work(target, workspace)
+            content = source.read_text(encoding="utf-8-sig", errors="replace")
             title = ""
             for line in content.splitlines():
                 line = line.strip()
@@ -221,11 +247,11 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
                     title = re.sub(r"^[#*>\-\s]+", "", line).strip()
                     break
             self._send_json({
-                "name": target.name,
-                "title": title or target.stem,
+                "name": source.name,
+                "title": title or source.stem,
                 "path": rel_path,
-                "content": content,
-                "size": target.stat().st_size
+                "content": work_article(content) if source != target else content,
+                "size": source.stat().st_size
             })
             return
         if parsed.path == "/api/tools":
@@ -237,10 +263,11 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
             workspace = self.app_server.agent.root
             target = (workspace / rel_path).resolve() if rel_path else None
             if target and target.is_relative_to(workspace / "works") and target.is_file():
+                target = legacy_work(target, workspace)
                 content = target.read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(target.name)}")
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
@@ -278,7 +305,7 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query)
             conversation_id = query.get("conversation_id", [self.app_server.config.conversation_id])[0]
             limit = _bounded_int(query.get("limit", ["100"])[0], 1, 200)
-            self._send_json(self._dialogue(conversation_id, limit))
+            self._send_json(self._dialogue(conversation_id, limit, query.get("before", [None])[0]))
             return
         if parsed.path == "/api/timeline":
             query = parse_qs(parsed.query)
@@ -289,18 +316,50 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         parsed = urlparse(self.path)
+        if parsed.path == "/api/voice/speech":
+            self._voice()
+            return
         try:
             body = self._read_json()
+            if parsed.path == "/api/personas/dialogue-context":
+                if (self.client_address[0] != "127.0.0.1" or self.headers.get_content_type() != "application/json"
+                        or self.headers.get("Host") not in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}):
+                    raise ValueError("请从本机对话页面查看上下文")
+                from .continuity import inspect_context
+                with self.app_server.agent_lock:
+                    agent = self.app_server.agent
+                    if body.get("persona_id") != agent.root.name:
+                        raise ValueError("当前角色已变更，请重新打开")
+                    result = inspect_context(agent.root, body.get("tokens"))
+                self._send_json(result)
+                return
+            if parsed.path == "/api/personas/open-memory":
+                if self.client_address[0] != "127.0.0.1" or self.headers.get_content_type() != "application/json":
+                    raise ValueError("请从本机对话页面打开记忆目录")
+                with self.app_server.agent_lock:
+                    result = self._memory_file(body)
+                self._send_json(result)
+                return
+            if parsed.path == "/api/models" and self.app_server.configure_models:
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+                    raise ValueError("请从本机对话页面提交")
+                self.app_server.configure_models(body)
+                self._send_json({"ok": True})
+                return
+            memory_call = parsed.path == "/api/tools/call" and body.get("name") in ("user_preferences", "user_preferences_get", "context_get")
+            if self.app_server.configure_models and not self.app_server.lifecycle and not memory_call:
+                self._send_json({"error": "请先保存模型设置"}, status=HTTPStatus.CONFLICT)
+                return
             if parsed.path == "/api/personas/select":
                 active = self.app_server.switch_persona(body.get("persona_id"))
                 self._send_json({"ok": True, "active": active})
                 return
             if parsed.path == "/api/personas/create":
-                created = self.app_server.persona_manager.create_persona(
-                    body.get("persona_id", ""),
-                    body.get("name", ""),
-                    body.get("definition", "")
-                )
+                with self.app_server.agent_lock:
+                    created = self.app_server.persona_manager.create_persona(
+                        body.get("persona_id", ""), body.get("name", ""),
+                        body.get("definition", ""), body.get("memory_from", "")
+                    )
                 self.app_server.switch_persona(created["id"])
                 self._send_json({"ok": True, "persona": created, "active": created["id"]})
                 return
@@ -321,6 +380,8 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "persona": reset})
                 return
             if parsed.path == "/api/personas/delete":
+                if not body.get("persona_id") or body.get("confirm_delete") != body["persona_id"]:
+                    raise ValueError("请确认永久删除该角色及全部记忆")
                 active = self.app_server.delete_persona(body.get("persona_id", ""))
                 self._send_json({"ok": True, "active": active})
                 return
@@ -345,14 +406,124 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    def _memory_file(self, body):
+        agent = self.app_server.agent
+        if body.get("persona_id") != agent.root.name:
+            raise ValueError("当前角色已变更，请刷新页面后重试")
+        folder = agent.memory_root
+        files = {**TOPICS, "dialogue": "对话原文", "life": "自主生活"}
+        files.update({name: label for name, label in MEMORY_FILES.items()
+                      if (folder / name).is_file() and not (folder / name).is_symlink()})
+        if "file" not in body:
+            return {"files": files}
+        name = body["file"]
+        if not isinstance(name, str) or name not in files:
+            raise ValueError("记忆文件不存在")
+        editable = name in TOPICS or name in ("core/self.md", "core/user.md")
+        if not editable and "content" in body:
+            raise ValueError("此文件只读")
+        if name in ("dialogue", "life"):
+            return {"content": rollout(agent, name), "editable": False}
+        if name in TOPICS:
+            path = memory_path(agent.root, settings(agent.root)["conversation_id"])
+            state = read_json(path, {})
+            group = state.setdefault("entries", {}).setdefault(name, {})
+            content = "\n\n".join(f"## {key}\n{item['text']}" for key, item in group.items())
+            sources = {key: item["refs"] for key, item in group.items()}
+        else:
+            path = folder / name
+            content = path.read_text(encoding="utf-8")
+            sources = {}
+        revision = sha256(str(path).encode() + (path.read_bytes() if path.exists() else b"")).hexdigest()
+        if "content" in body:
+            if body.get("revision") != revision:
+                raise ValueError("文件已更新，请复制你的修改并重新打开文件")
+            updated = body["content"]
+            if name in TOPICS:
+                sections = {}
+                now = agent.clock.now().astimezone().isoformat()
+                for block in re.split(r"(?m)(?=^## )", updated.strip()):
+                    if not block:
+                        continue
+                    title, _, text = block.partition("\n")
+                    key = title.removeprefix("## ").strip()
+                    if not title.startswith("## ") or not key or not text.strip() or key in sections:
+                        raise ValueError("每条记忆使用独立的 ## 标题，下一行填写正文")
+                    item = group.get(key)
+                    sections[key] = item if item and item["text"] == text.strip() else {
+                        "text": text.strip(), "refs": ["manual:" + now], "updated": now}
+                state["entries"][name] = sections
+                atomic_write_json(path, state)
+            else:
+                atomic_write_text(path, updated)
+            return self._memory_file({"persona_id": agent.root.name, "file": name})
+        return {"content": content, "editable": editable, "revision": revision, "sources": sources}
+
     def _health(self):
         return self.app_server.tools.call("health")
+
+    def _voice(self):
+        origin = self.headers.get("Origin")
+        if origin and origin not in {f"http://{self.headers.get('Host')}", f"https://{self.headers.get('Host')}"}:
+            self._send_json({"error": "请从本机对话页面使用语音"}, status=HTTPStatus.FORBIDDEN)
+            return
+        streaming = False
+        try:
+            if self.headers.get_content_type() != "application/json":
+                raise ValueError("需要 JSON 格式的朗读请求")
+            body = self._read_json()
+            manager = self.app_server.persona_manager
+            active = manager.get_active_persona_id() if manager else "default"
+            if manager and body.get("persona_id") not in (None, active):
+                raise ValueError("当前人设已切换")
+            segments = list(speech_segments(_required_text(body, "text", max_length=10000)))
+            if not segments:
+                raise ValueError("这条消息没有可朗读的文字")
+            if body.get("stream") is not True:
+                spoken = " ".join(segments)
+                if len(spoken) > 600:
+                    spoken = spoken[:600].rstrip() + "。其余内容请看文字消息。"
+                audio = self.app_server.speech.synthesize(spoken)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(audio)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(audio)
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = streaming = True
+            for segment in segments:
+                if manager and manager.get_active_persona_id() != active:
+                    raise ValueError("当前人设已切换")
+                audio = self.app_server.speech.synthesize(segment)
+                self._voice_line({"audio": base64.b64encode(audio).decode("ascii")})
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except (OSError, ValueError, RuntimeError) as exc:
+            message = str(exc) if isinstance(exc, ValueError) else "Genie-TTS 暂不可用，请检查本机服务"
+            if streaming:
+                try:
+                    self._voice_line({"error": message})
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    return
+            else:
+                status = HTTPStatus.BAD_REQUEST if isinstance(exc, ValueError) else HTTPStatus.SERVICE_UNAVAILABLE
+                self._send_json({"error": message}, status=status)
+
+    def _voice_line(self, value):
+        self.wfile.write(json.dumps(value, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.wfile.flush()
 
     def _state(self):
         return self.app_server.tools.call("state")
 
-    def _dialogue(self, conversation_id, limit):
-        return self.app_server.tools.call("dialogue_history", {"conversation_id": conversation_id, "limit": limit})
+    def _dialogue(self, conversation_id, limit, before=None):
+        return self.app_server.tools.call("dialogue_history", {"conversation_id": conversation_id, "limit": limit, **({"before": before} if before else {})})
 
     def _timeline(self, limit):
         return self.app_server.tools.call("timeline", {"limit": limit})
@@ -360,21 +531,25 @@ class AgentWebUIHandler(BaseHTTPRequestHandler):
     def _message(self, body):
         return self.app_server.tools.call("dialogue_reply", {
             "text": _required_text(body, "text", max_length=10000),
+            "origin": "web",
             "conversation_id": body.get("conversation_id") or self.app_server.config.conversation_id})
 
     def _stream_message(self, body):
         from contextlib import closing
+        from itertools import chain
         text = _required_text(body, "text", max_length=10000)
         conversation_id = body.get("conversation_id") or self.app_server.config.conversation_id
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
         try:
-            with closing(self.app_server.tools.stream(text, conversation_id)) as stream:
-                for event in stream:
+            with closing(self.app_server.tools.stream(text, conversation_id, origin="web",
+                                                      web_batch=body.get("batch") is True)) as stream:
+                first = next(stream)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                for event in chain((first,), stream):
                     self.wfile.write(event.to_sse())
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -446,7 +621,7 @@ def load_or_initialize(root: Path, *, heartbeat_interval: timedelta | None = Non
 
 
 def main(argv: list[str] | None = None) -> None:
-    from .personas import persona_arguments
+    from .personas import persona_arguments, resolve_workspace
     parser = argparse.ArgumentParser(description="Run the local Persistent Life Agent Web UI")
     persona_arguments(parser)
     parser.add_argument("--root", type=Path, default=Path("var/web_agent"))
@@ -458,9 +633,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     mgr = PersonaManager(args.root)
-    mgr.ensure_layout()
-    active_id = args.persona_id or mgr.get_active_persona_id()
-    workspace = mgr.get_workspace(active_id)
+    workspace = resolve_workspace(args.root, args.persona_id, args.persona)
+    mgr.set_active_persona_id(workspace.name)
 
     with RootLease(args.root):
         agent = load_agent(workspace, harness=args.harness, heartbeat_interval=timedelta(minutes=args.heartbeat_minutes))

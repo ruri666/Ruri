@@ -160,6 +160,7 @@
     }
     textarea.chat-input {
       flex: 1;
+      min-width: 0;
       resize: none;
       height: 52px;
       max-height: 150px;
@@ -173,6 +174,10 @@
       transition: border-color 0.15s ease;
     }
     textarea.chat-input:focus { border-color: var(--sky); }
+    .chat-form button { white-space: nowrap; }
+    .chat-form button[hidden] { display: none; }
+    .message .meta { align-items: center; }
+    .message .meta button { padding: 2px 8px; }
 
     /* Aside: Persona Live State */
     .state-stack { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
@@ -202,6 +207,7 @@
     .works-container { padding: 16px; display: flex; flex-direction: column; gap: 16px; max-height: 600px; overflow-y: auto; }
     
     .day-group {
+      flex-shrink: 0;
       border: 1px solid var(--border);
       border-radius: 12px;
       background: rgba(15, 23, 42, 0.3);
@@ -328,6 +334,16 @@
       z-index: 100; display: none; align-items: center; justify-content: center;
     }
     .modal-backdrop.open { display: flex; }
+    #context-view { width:min(840px,92vw); max-height:84vh; overflow:auto; color:var(--text,#e2e8f0); background:#151f32; border:1px solid var(--border); border-radius:14px; padding:20px; }
+    #context-view::backdrop { background:#020617bb; }
+    #context-view summary { padding:10px 0; cursor:pointer; border-top:1px solid var(--border); }
+    #context-view pre { white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; background:#0b1120; border-radius:8px; }
+    #context-view input { width:100px; padding:7px; }
+    #memory-dialog { width: min(900px, 90vw); padding: 0; background: #151f32; color: #e2e8f0; border: 1px solid var(--border); border-radius: 14px; }
+    #memory-dialog::backdrop { background: #020617bb; }
+    #memory-dialog select, #memory-content { background: #0b1120; color: inherit; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+    #memory-content { height: 48vh; resize: vertical; font: 14px/1.7 Consolas, monospace; }
+    #memory-status { margin-right: auto; align-self: center; font-size: 13px; }
     .modal-box {
       background: #151f32; border: 1px solid var(--border);
       border-radius: 14px; width: 90%; max-width: 650px; max-height: 85vh;
@@ -345,6 +361,16 @@
       padding: 10px 12px; color: #fff; font: inherit; outline: none;
     }
     .form-group textarea { resize: vertical; min-height: 120px; }
+    #life-controls { padding: 8px 16px; border-bottom: 1px solid var(--border); }
+    .life-toolbar, #model-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+    #model-settings { margin-top: 6px; }
+    #model-settings summary { cursor: pointer; color: #fde68a; }
+    #model-form { margin: 8px 0; }
+    .provider-line { display:flex; flex-wrap:wrap; align-items:end; gap:8px; width:100%; }
+    .provider-line [hidden], #web-search-option[hidden] { display:none; }
+    .provider-line small { color:var(--text-muted); overflow-wrap:anywhere; }
+    #preferences-frame { width: 100%; height: 76vh; border: 0; }
+    #life-error { color: #fda4af; }
 
     @media (max-width: 960px) {
       .section-chat { grid-template-columns: 1fr; }
@@ -364,6 +390,8 @@
         <select id="persona-select" aria-label="切换人格"></select>
         <button id="btn-new-persona" class="secondary" title="新建人格">+ 新建</button>
         <button id="btn-edit-persona" class="secondary" title="修改核心人设">✏️ 修改人设</button>
+        <button id="btn-context" class="secondary" disabled>对话上下文</button>
+        <button id="btn-open-memory" class="secondary" disabled>📂 打开记忆目录</button>
         <button id="btn-reset-persona" class="secondary" title="重置当前人格过往记忆与成果">🔄 重置</button>
         <button id="btn-delete-persona" class="danger" title="删除当前人格">🗑️ 删除</button>
       </div>
@@ -390,11 +418,52 @@
           <h2>💬 实时对话 <span id="conversation-id" style="font-size:11px; font-weight:normal; color:var(--text-muted);"></span></h2>
           <div id="reply-status" aria-live="polite" style="font-size:11px; color:#fde68a;"></div>
         </div>
+        <div id="life-controls" __LIFE_CONTROLS__>
+          <div class="life-toolbar">
+            <span id="life-status" class="badge free" aria-live="polite">请先设置模型</span>
+            <button id="life-toggle" disabled>开启自主生命</button>
+            <button id="open-preferences" class="secondary">用户偏好采集</button>
+          </div>
+          <details id="model-settings">
+            <summary id="model-summary">模型设置</summary>
+            <form id="model-form">
+              <div class="provider-line" data-role="a">
+                <label class="form-group">A · 对话和日程<select name="provider_a">
+                  <option value="codex">精简 Codex CLI</option><option value="openai">OpenAI API</option>
+                  <option value="deepseek">DeepSeek API</option><option value="gemini">Gemini API</option>
+                  <option value="compatible">自定义兼容接口</option>
+                </select></label>
+                <label class="form-group">Codex 模型<select name="model_a" required><option value="">选择模型</option></select></label>
+                <label class="form-group">推理强度<select name="effort_a"></select></label>
+                <label class="form-group" hidden>API 模型 ID<input type="text" name="api_model_a" disabled required autocomplete="off"></label>
+                <small></small>
+              </div>
+              <div class="provider-line" data-role="c">
+                <label class="form-group">C · 记忆与压缩<select name="provider_c">
+                  <option value="codex">精简 Codex CLI</option><option value="openai">OpenAI API</option>
+                  <option value="deepseek">DeepSeek API</option><option value="gemini">Gemini API</option>
+                  <option value="compatible">自定义兼容接口</option>
+                </select></label>
+                <label class="form-group">Codex 模型<select name="model_c" required><option value="gpt-6.2-sol">gpt-6.2-sol</option></select></label>
+                <label class="form-group">推理强度<select name="effort_c"></select></label>
+                <label class="form-group" hidden>API 模型 ID<input type="text" name="api_model_c" disabled required autocomplete="off"></label>
+                <small></small>
+              </div>
+              <label id="web-search-option"><input type="checkbox" name="web_search"> 允许对话按需联网搜索</label>
+              <button>保存模型</button>
+            </form>
+          </details>
+          <output id="life-error" aria-live="polite"></output>
+        </div>
         <div id="messages">
           <div class="empty">还没有对话。输入一句话开始。</div>
         </div>
         <form class="chat-form" id="message-form">
           <textarea class="chat-input" id="message" placeholder="与当前人格交流……（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button class="secondary" id="voice-input" type="button" hidden>ChatGPT 听写</button>
+          <button class="secondary" id="voice-stop" type="button" hidden>停止朗读</button>
+          <label><input id="voice-auto" type="checkbox" checked> 自动朗读回复</label>
+          <span id="voice-status" role="status"></span>
           <button id="send" type="submit">发送</button>
         </form>
         <div id="chat-error" style="color:#f87171; font-size:11px; padding:4px 16px; min-height:18px;"></div>
@@ -446,7 +515,7 @@
     </section>
 
     <!-- 2. 然后是：产出结果 · 按日统计 (Deliverables / Works) -->
-    <section class="panel section-works" aria-label="产出结果">
+    <section id="user-work" class="panel section-works" aria-label="产出结果">
       <div class="panel-head">
         <h2>📚 产出结果 · 历史成果 <span id="works-total-badge" style="font-size:11px; background:#334155; padding:2px 8px; border-radius:999px; color:#cbd5e1; font-weight:normal;">0 篇</span></h2>
         <div class="works-toolbar">
@@ -484,6 +553,30 @@
   </main>
 
   <!-- Modals -->
+  <dialog id="context-view" aria-labelledby="context-heading">
+    <button id="context-close" class="secondary" style="float:right">关闭</button>
+    <h3 id="context-heading">对话上下文</h3>
+    <label>连续对话预算 <input id="context-budget" type="number" min="2048" max="65536"> tokens</label>
+    <button id="context-save">保存</button> <button class="secondary" id="context-refresh">刷新</button>
+    <p id="context-info" role="status"></p>
+    <div id="context-sections"></div>
+  </dialog>
+  <dialog id="memory-dialog" aria-labelledby="memory-title">
+    <div class="modal-header">
+      <h3 id="memory-title"></h3>
+      <button id="memory-close" class="secondary">关闭</button>
+    </div>
+    <div class="modal-body">
+      <select id="memory-file" aria-label="选择记忆文件"></select>
+      <textarea id="memory-content" aria-label="记忆文件内容" readonly spellcheck="false" placeholder="请从上方选择要查看的记忆文件"></textarea>
+      <details id="memory-sources" hidden><summary>查看来源</summary><div style="white-space:pre-wrap;overflow-wrap:anywhere"></div></details>
+    </div>
+    <div class="modal-footer">
+      <span id="memory-status" role="status"></span>
+      <button id="memory-save" disabled>保存修改</button>
+    </div>
+  </dialog>
+
   <!-- 1. 修改核心人设弹窗 -->
   <div class="modal-backdrop" id="modal-edit-persona">
     <div class="modal-box">
@@ -527,6 +620,11 @@
         <div class="form-group">
           <label>核心人设设定描述</label>
           <textarea id="new-persona-def" rows="5" placeholder="定义新人格的性格、职业、表达风格与长期目标……"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="memory-from">迁移记忆</label>
+          <select id="memory-from"></select>
+          <small>复制所选角色的全部记忆，原角色保留。人设、日程和作品不会复制。</small>
         </div>
       </div>
       <div class="modal-footer">
@@ -581,6 +679,15 @@
   </div>
 
   <!-- 5. 成果在线阅读弹窗 -->
+  <div class="modal-backdrop" id="modal-preferences">
+    <div class="modal-box" style="max-width:1080px;">
+      <div class="modal-header">
+        <h3>用户偏好采集</h3>
+        <button class="secondary btn-close-modal">返回对话</button>
+      </div>
+      <iframe id="preferences-frame" title="偏好采集设置" data-src="__PREFERENCES_URL__"></iframe>
+    </div>
+  </div>
   <div class="modal-backdrop" id="modal-preview-work">
     <div class="modal-box" style="max-width:850px;">
       <div class="modal-header">
@@ -606,6 +713,8 @@
     let currentPersonas = [];
     let activePersona = null;
     let streaming = false;
+    let sendVersion = 0;
+    let accepting = false;
     let replyPending = false;
     let pendingReplyRecord = null;
 
@@ -637,8 +746,16 @@
     async function loadPersonas() {
       try {
         const data = await api('/api/personas');
+        const previousId = activePersona?.id;
         currentPersonas = data.personas || [];
         activePersona = currentPersonas.find(p => p.id === data.active) || currentPersonas[0];
+        $('btn-context').disabled = !activePersona;
+        if (previousId !== activePersona?.id) $('context-view').close();
+        $('btn-open-memory').disabled = !activePersona;
+        if (previousId !== activePersona?.id) {
+          stopSpeech();
+          $('voice-input').dispatchEvent(new Event('dictation-cancel'));
+        }
         
         const sel = $('persona-select');
         sel.innerHTML = '';
@@ -653,7 +770,7 @@
         if (activePersona) {
           $('state-persona-name').textContent = activePersona.name || activePersona.id;
           $('state-persona-desc').textContent = activePersona.definition || '未填写人设定义';
-          $('delete-target-name').textContent = activePersona.name || activePersona.id;
+
         }
       } catch (e) {
         showError('加载人格列表失败: ' + e.message);
@@ -675,7 +792,138 @@
       }
     });
 
-    // 1. Edit Core Persona
+    const contextView = $('context-view');
+    let contextOwner;
+    async function showContext(save=false) {
+      const owner = contextOwner;
+      const info = $('context-info'), sections = $('context-sections');
+      sections.replaceChildren();
+      info.textContent = '正在读取…';
+      try {
+        const data = await api('/api/personas/dialogue-context', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({persona_id:owner, ...(save ? {tokens:Number($('context-budget').value)} : {})})
+        });
+        if (owner !== activePersona?.id || !contextView.open) return;
+        const {latest, limits, count, through} = data;
+        $('context-budget').value = limits.tokens;
+        info.textContent = (save ? '已保存，下一轮生效。' : '') +
+          '触发线 ' + limits.trigger + ' · 保留原文约 ' + limits.keep + ' · 摘要目标 ' + limits.summary +
+          ' · 已压缩 ' + count + ' 次' + (through ? ' · 截至 ' + through : '') +
+          (latest.request ? '。最近组装于 ' + latest.at + '，应用层估算 ' + latest.estimate +
+          ' tokens，不含宿主指令与输出。' : '。尚无请求，发送消息后刷新。');
+        if (!latest.request) return;
+        const ctx = latest.request.context;
+        const names = {core_memory:'角色核心记忆', user_core_memory:'用户核心记忆', stable_preferences:'对话核心偏好',
+          recent_activities:'近期活动', current_state:'当前状态', recent_interests:'近期关注', long_term:'长期记忆',
+          continuous_dialogue:'连续对话与摘要', retrieved_memory:'本轮检索与命中词', message:'当前输入',
+          autonomous_activity_status:'当前活动', current_time:'当前时间', conversation_id:'会话', persona:'人设来源'};
+        function section(label,value) {
+          const el=document.createElement('details'), heading=document.createElement('summary'), body=document.createElement('pre');
+          heading.textContent=label;
+          body.textContent=typeof value==='string'?value:JSON.stringify(value,null,2);
+          el.append(heading,body);
+          sections.append(el);
+        }
+        for (const [key,n] of Object.entries(data.parts)) {
+          section((names[key] || key) + ' · 约 ' + n + ' tokens', ctx.base[key] ?? ctx.working[key] ?? latest.request[key]);
+        }
+        if (latest.searches?.length) section('本轮联网搜索', latest.searches);
+        if (latest.usage) section('推理服务回报的用量',latest.usage);
+        section('完整应用请求',latest.prompt || latest.request);
+      } catch (err) { info.textContent=err.message; }
+    }
+    $('btn-context').onclick=()=>{
+      contextOwner=activePersona.id;
+      $('context-heading').textContent=activePersona.name+' · 对话上下文';
+      contextView.showModal();
+      showContext();
+    };
+    $('context-close').onclick=()=>contextView.close();
+    $('context-refresh').onclick=()=>showContext();
+    $('context-save').onclick=()=>showContext(true);
+    const memoryDialog = $('memory-dialog');
+    const memoryFile = $('memory-file');
+    const memoryContent = $('memory-content');
+    const memorySave = $('memory-save');
+    const memoryStatus = $('memory-status');
+    let memoryPersona, openedFile, revision;
+
+    function canLeaveMemory() {
+      return !memoryFile.disabled && (memorySave.disabled || confirm('放弃未保存的修改？'));
+    }
+    $('memory-close').onclick = () => {
+      if (canLeaveMemory()) memoryDialog.close();
+    };
+    memoryDialog.oncancel = event => {
+      if (!canLeaveMemory()) event.preventDefault();
+    };
+    async function requestMemory(params) {
+      memoryFile.disabled = true;
+      memoryContent.disabled = true;
+      memorySave.disabled = true;
+      memoryStatus.textContent = 'content' in params ? '保存中…' : '读取中…';
+      try {
+        const data = await api('/api/personas/open-memory', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({persona_id: memoryPersona, ...params})
+        });
+        revision = data.revision;
+        if (data.files) {
+          for (const [name, label] of Object.entries(data.files)) {
+            memoryFile.add(new Option(name.includes('.') ? label + ' · ' + name : label, name));
+          }
+          memoryStatus.textContent = memoryFile.length > 1 ? '' : '暂无记忆文件';
+        } else {
+          openedFile = params.file;
+          const sources = $('memory-sources');
+          sources.open = false;
+          sources.lastElementChild.textContent = Object.entries(data.sources || {}).map(
+            ([key, refs]) => key + ' · ' + refs.join('、')).join('\n');
+          sources.hidden = !sources.lastElementChild.textContent;
+          memoryContent.value = data.content;
+          memoryContent.placeholder = data.editable ? '## 记忆标题\n在下一行填写正文' : '暂无记录';
+          memoryContent.scrollTop = 0;
+          memoryContent.readOnly = !data.editable;
+          memoryStatus.textContent = 'content' in params ? '已保存' : data.editable ? '可编辑 · 使用 ## 标题分隔条目' : '只读';
+        }
+      } catch (error) {
+        memorySave.disabled = !('content' in params);
+        memoryStatus.textContent = error.message;
+        memoryFile.value = openedFile;
+      } finally {
+        memoryFile.disabled = false;
+        memoryContent.disabled = false;
+      }
+    }
+    $('btn-open-memory').onclick = () => {
+      memoryPersona = activePersona.id;
+      $('memory-title').textContent = (activePersona.name || memoryPersona) + ' · 记忆目录';
+      openedFile = '';
+      $('memory-sources').hidden = true;
+      memoryContent.placeholder = '请从上方选择要查看的记忆文件';
+      memoryContent.value = '';
+      memoryContent.readOnly = true;
+      const placeholder = new Option('选择记忆文件', '', true, true);
+      placeholder.disabled = true;
+      memoryFile.replaceChildren(placeholder);
+      memoryDialog.showModal();
+      requestMemory({});
+    };
+    memoryFile.onchange = () => {
+      if (!canLeaveMemory()) {
+        memoryFile.value = openedFile;
+        return;
+      }
+      requestMemory({file: memoryFile.value});
+    };
+    memoryContent.oninput = () => {
+      memorySave.disabled = false;
+      memoryStatus.textContent = '尚未保存';
+    };
+    memorySave.onclick = () => requestMemory({file: openedFile, revision, content: memoryContent.value});
+
     $('btn-edit-persona').addEventListener('click', () => {
       if (!activePersona) return;
       $('edit-persona-name').value = activePersona.name || activePersona.id;
@@ -706,6 +954,8 @@
       $('new-persona-id').value = '';
       $('new-persona-name').value = '';
       $('new-persona-def').value = '';
+      $('memory-from').replaceChildren(new Option('从空白记忆开始', ''),
+        ...currentPersonas.map(p => new Option(p.name + ' (' + p.id + ')', p.id)));
       openModal('modal-new-persona');
     });
 
@@ -718,7 +968,7 @@
         await api('/api/personas/create', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({persona_id: pid, name, definition: def})
+          body: JSON.stringify({persona_id: pid, name, definition: def, memory_from: $('memory-from').value})
         });
         closeModal('modal-new-persona');
         await refreshAll();
@@ -755,7 +1005,8 @@
     $('btn-delete-persona').addEventListener('click', () => {
       if (!activePersona) return;
       if (currentPersonas.length <= 1) return alert('当前只有一个人格，不能删除唯一个人格');
-      $('delete-target-name').textContent = activePersona.name || activePersona.id;
+      $('delete-target-name').dataset.id = activePersona.id;
+      $('delete-target-name').textContent = activePersona.name + ' (' + activePersona.id + ')';
       openModal('modal-delete-persona');
     });
 
@@ -765,7 +1016,7 @@
         await api('/api/personas/delete', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({persona_id: activePersona.id})
+          body: JSON.stringify({persona_id: $('delete-target-name').dataset.id, confirm_delete: $('delete-target-name').dataset.id})
         });
         closeModal('modal-delete-persona');
         await refreshAll();
@@ -775,27 +1026,167 @@
     });
 
     // --- Section 1: Dialogue & State ---
+    let speechContext, playback;
+    const voiceButton = $('voice-input');
+    voiceButton.addEventListener('click', stopSpeech);
+
+    async function voiceResponse(response) {
+      if (response.ok) return response;
+      throw new Error((await response.json()).error || '语音请求失败');
+    }
+
+    function stopSpeech() {
+      if (playback) {
+        playback.controller.abort();
+        playback.sources.forEach(source => source.stop());
+        playback = null;
+      }
+      $('voice-stop').hidden = true;
+      $('voice-status').textContent = '';
+    }
+
+    $('voice-stop').onclick = stopSpeech;
+    const autoVoice = $('voice-auto');
+    autoVoice.checked = localStorage.getItem('life.autoVoice') !== 'false';
+
+    function enableAudio() {
+      speechContext ??= new AudioContext();
+      return speechContext.resume();
+    }
+
+    autoVoice.onchange = () => {
+      localStorage.setItem('life.autoVoice', String(autoVoice.checked));
+      if (autoVoice.checked) enableAudio().catch(error => showError(error.message));
+      else stopSpeech();
+    };
+
+    async function playSpeech(record) {
+      if (!record.text || voiceButton.dataset.recording) return;
+      stopSpeech();
+      const session = {controller: new AbortController(), sources: new Set(), done: false,
+        persona: activePersona?.id};
+      playback = session;
+      $('voice-stop').hidden = false;
+      $('voice-status').textContent = 'Genie-TTS 正在合成…';
+      showError('');
+      const finish = () => {
+        if (playback === session && session.done && !session.sources.size) stopSpeech();
+      };
+      try {
+        const ready = enableAudio();
+        if (speechContext.state === 'suspended') $('voice-status').textContent = '点击朗读以允许播放';
+        await ready;
+        if (playback !== session) return;
+        $('voice-status').textContent = 'Genie-TTS 正在合成…';
+        const response = await voiceResponse(await fetch('/api/voice/speech', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({text: record.text, persona_id: session.persona, stream: true}),
+          signal: session.controller.signal
+        }));
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending = '', next = 0;
+        while (playback === session) {
+          const {value, done} = await reader.read();
+          if (done) break;
+          pending += value;
+          const lines = pending.split('\n');
+          pending = lines.pop();
+          for (const line of lines) {
+            const part = JSON.parse(line);
+            if (part.error) throw new Error(part.error);
+            const bytes = Uint8Array.from(atob(part.audio), byte => byte.charCodeAt(0));
+            const audio = await speechContext.decodeAudioData(bytes.buffer);
+            if (playback !== session) return;
+            const source = speechContext.createBufferSource();
+            source.buffer = audio;
+            source.connect(speechContext.destination);
+            session.sources.add(source);
+            $('voice-status').textContent = '正在播放';
+            source.onended = () => {
+              source.disconnect();
+              session.sources.delete(source);
+              if (playback === session && !session.sources.size && !session.done) {
+                $('voice-status').textContent = 'Genie-TTS 正在合成下一段…';
+              }
+              finish();
+            };
+            next = Math.max(next, speechContext.currentTime + 0.02);
+            source.start(next);
+            next += audio.duration;
+          }
+        }
+      } catch (error) {
+        if (playback === session) {
+          session.controller.abort();
+          showError(error.message);
+        }
+      } finally {
+        session.done = true;
+        finish();
+      }
+    }
+
     function messageElement(record, pending=false) {
       const el = document.createElement('div');
       el.className = 'message ' + (record.role === 'user' ? 'user' : 'agent') + (pending ? ' pending' : '');
       const meta = document.createElement('div');
       meta.className = 'meta';
       meta.textContent = (record.role === 'user' ? '你' : (activePersona ? activePersona.name : 'Agent')) + ' · ' + time(record.recorded_at);
+      if (record.role === 'agent' && !pending) {
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'secondary';
+        play.textContent = '朗读';
+        play.onclick = () => playSpeech(record);
+        meta.append(play);
+      }
       const body = document.createElement('div');
       body.textContent = record.text || '';
       el.append(meta, body);
       return {el, body};
     }
 
-    function renderDialogue(data) {
+    function replyElements(record, pending=false) {
+      const parts = record.text.replace(/(?:[，。！？；!?;…]+|[.,]+(?=\s|$|[”’"]))[”’」』】）》"]*/gu, '$&\n').split('\n');
+      return parts.map(text => text.trim()).filter(Boolean)
+        .map(text => messageElement({...record, text}, pending).el);
+    }
+
+    function renderDialogue(data, prepend = false) {
       const box = $('messages');
-      box.textContent = '';
+      const owner = activePersona?.id || '';
+      if (!prepend && box.dataset.owner === owner && box.scrollHeight - box.clientHeight - box.scrollTop > 32) return;
+      box.dataset.owner = owner;
+      const height = box.scrollHeight;
+      const top = box.scrollTop;
+      if (!prepend) box.textContent = '';
+      else box.querySelector('[data-older]')?.remove();
+      if (prepend && !data.records.length) return;
       if (!data.records || !data.records.length) {
         box.innerHTML = '<div class="empty">还没有对话。输入一句话开始。</div>';
         return;
       }
-      data.records.forEach(r => box.appendChild(messageElement(r).el));
-      box.scrollTop = box.scrollHeight;
+      const page = document.createDocumentFragment();
+      if (data.has_more) {
+        const older = document.createElement('button');
+        older.dataset.older = '';
+        older.textContent = '查看更早的消息';
+        older.onclick = async () => {
+          older.disabled = true;
+          try {
+            const query = new URLSearchParams({conversation_id: conversationId, before: data.records[0].record_id});
+            const previous = await api('/api/dialogue?' + query);
+            if (older.isConnected && owner === (activePersona?.id || '')) renderDialogue(previous, true);
+          } catch (e) { showError(e.message); older.disabled = false; }
+        };
+        page.append(older);
+      }
+      for (const r of data.records)
+        if (r.role === 'agent') page.append(...replyElements(r));
+        else page.appendChild(messageElement(r).el);
+      box.prepend(page);
+      box.scrollTop = prepend ? top + box.scrollHeight - height : box.scrollHeight;
     }
 
     function appendLiveRecord(record, pending=false) {
@@ -833,11 +1224,11 @@
       });
     }
 
-    async function streamMessage(text) {
+    async function streamMessage(text, version) {
       const res = await fetch('/api/message/stream', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({text, conversation_id: conversationId})
+        body: JSON.stringify({text, conversation_id: conversationId, batch:true})
       });
       if (!res.ok) {
         let data = {};
@@ -845,7 +1236,7 @@
         throw new Error(data.message || data.error || '请求失败');
       }
       const reader = res.body.getReader(), decoder = new TextDecoder();
-      let buffer = '', agentBody = null, doneResponse = null;
+      let buffer = '', partial = '', live = [], doneResponse = null;
       const dispatch = (block) => {
         if (!block.trim()) return;
         let event = 'message', dataText = '';
@@ -856,21 +1247,30 @@
         if (!dataText) return;
         const payload = JSON.parse(dataText);
         const data = payload.data || payload;
+        if (version !== sendVersion) return;
         if (event === 'start') {
+          if ($('message').value.trim() === text) $('message').value = '';
           appendLiveRecord(data.user);
-          $('reply-status').textContent = '消息已收到，正在处理…';
+          if (data.batching) {
+            accepting = false;
+            $('send').disabled = false;
+          }
+          $('reply-status').textContent = data.batching ? '已收到，可以继续发送…' : '消息已收到，正在处理…';
         } else if (event === 'delta' && data.text) {
-          if (!agentBody) agentBody = appendLiveRecord({role:'agent', recorded_at: new Date().toISOString(), text:''}, true);
-          agentBody.textContent += data.text;
+          partial += data.text;
+          live.forEach(el => el.remove());
+          live = replyElements({role:'agent', recorded_at:new Date().toISOString(), text:partial}, true);
+          $('messages').append(...live);
           $('messages').scrollTop = $('messages').scrollHeight;
         } else if (event === 'done') {
           doneResponse = data.response || data;
           replyPending = Boolean(doneResponse.pending);
           pendingReplyRecord = replyPending ? doneResponse.user?.record_id : null;
           if (doneResponse.agent) {
-            if (!agentBody) agentBody = appendLiveRecord(doneResponse.agent);
-            else agentBody.textContent = doneResponse.agent.text;
-            agentBody.parentElement.classList.remove('pending');
+            live.forEach(el => el.remove());
+            $('messages').append(...replyElements(doneResponse.agent));
+            $('messages').scrollTop = $('messages').scrollHeight;
+            if ($('voice-auto').checked) playSpeech(doneResponse.agent);
           }
         }
       };
@@ -890,25 +1290,28 @@
 
     $('message-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (streaming || replyPending) return;
+      if ($('send').disabled || accepting) return;
       const input = $('message');
       const text = input.value.trim();
       if (!text) return;
+      if (autoVoice.checked && window.AudioContext) enableAudio().catch(error => showError(error.message));
       $('send').disabled = true;
+      const version = ++sendVersion;
+      accepting = true;
       streaming = true;
       $('reply-status').textContent = '正在思考…';
       showError('');
       let cancelled = false;
       try {
-        const response = await streamMessage(text);
+        const response = await streamMessage(text, version);
         cancelled = response.cancelled;
-        input.value = '';
-        await refreshAll();
       } catch (err) {
-        showError(err.message);
+        if (version === sendVersion) showError(err.message);
       } finally {
+        if (version !== sendVersion) return;
+        accepting = false;
         streaming = false;
-        $('send').disabled = replyPending;
+        $('send').disabled = false;
         $('reply-status').textContent = cancelled ? '本次处理已中止，未收到回复。'
           : replyPending ? '消息已收到，仍在处理…' : '';
         input.focus();
@@ -1022,6 +1425,8 @@
     });
 
     // --- Section 3: 日程与活动 · 图形可视化 ---
+    function activityTime(value) { return new Date(value).toLocaleString('zh-CN', {hour12: false}); }
+
     function renderActivityTree(activities) {
       const box = $('view-activities');
       box.textContent = '';
@@ -1057,15 +1462,23 @@
               ${node.activity_profile?.mode ? `<span style="font-size:11px; background:#1e293b; padding:2px 6px; border-radius:4px; color:#94a3b8;">${node.activity_profile.mode === 'work' ? '💼 工作' : '☕ 恢复'}</span>` : ''}
             </div>
             <div style="font-size:11px; color:var(--text-muted);">
-              ${node.actual_start ? `${time(node.actual_start).split(' ')[1]} ~ ${node.actual_end ? time(node.actual_end).split(' ')[1] : '进行中'}` : '未开始'}
+              ${node.actual_start ? `${activityTime(node.actual_start)} ~ ${node.actual_end ? activityTime(node.actual_end) : '进行中'}` : '未开始'}
             </div>
           `;
 
           const body = document.createElement('div');
           body.className = 'node-body';
           let bodyHtml = '';
+          if (node.motivation) bodyHtml += `<div>动机：${esc(node.motivation)}</div>`;
           if (node.goal) bodyHtml += `<div>🎯 目标：${esc(node.goal)}</div>`;
           if (node.summary) bodyHtml += `<div>📝 摘要：${esc(node.summary)}</div>`;
+          if (node.sources?.length) bodyHtml += `<div>关联记忆：${esc(node.sources.join('、'))}</div>`;
+          if (node.segments?.length) {
+            const history = node.segments.map(segment =>
+              `<div>${activityTime(segment.started_at)} ~ ${segment.ended_at ? activityTime(segment.ended_at) : '进行中'} ${esc(segment.interruption_reason || '')}</div>`
+            ).join('');
+            bodyHtml += `<details><summary>执行记录 · ${node.segments.length} 次</summary>${history}</details>`;
+          }
           body.innerHTML = bodyHtml || '<div>节点详情已折叠</div>';
 
           const childrenContainer = document.createElement('div');
@@ -1271,6 +1684,112 @@
     });
 
     // --- Controls & Global Refresh ---
+    if (!$('life-controls').hidden) {
+      $('send').disabled = true;
+      const form = $('model-form');
+      for (const select of form.querySelectorAll('[name^=effort_]')) {
+        for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) select.add(new Option(effort));
+        select.value = 'medium';
+      }
+      api('/api/models').then(({models}) => {
+        for (const select of form.querySelectorAll('[name^=model_]')) {
+          for (const {id, name} of models) {
+            if (!Array.from(select.options).some(option => option.value === id)) select.add(new Option(name, id));
+          }
+        }
+      });
+      $('open-preferences').addEventListener('click', () => {
+        const frame = $('preferences-frame');
+        if (!frame.hasAttribute('src')) frame.src = frame.dataset.src;
+        openModal('modal-preferences');
+      });
+      async function updateLife(path, data) {
+        $('life-error').textContent = '';
+        try {
+          await api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)});
+          await refreshAll();
+          return true;
+        } catch (error) {
+          $('life-error').textContent = error.message;
+          return false;
+        }
+      }
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        if (await updateLife('/api/models', Object.fromEntries(new FormData(form)))) {
+          $('model-settings').open = false;
+        }
+      });
+      $('life-toggle').addEventListener('click', () => updateLife('/api/tools/call', {
+        name: 'lifecycle_control', arguments: {action: $('life-toggle').value}
+      }));
+    }
+
+    function renderProvider(row) {
+      const key = row.dataset.role;
+      const fields = $('model-form').elements;
+      const provider = fields['provider_'+key].value;
+      const cli = provider === 'codex';
+      for (const name of ['model_', 'effort_', 'api_model_']) {
+        const field = fields[name+key];
+        field.disabled = field.parentElement.hidden = name === 'api_model_' ? cli : !cli;
+      }
+      if (key === 'a') $('web-search-option').hidden = !cli;
+      const prefix = provider === 'compatible' ? 'COMPANION_'+key.toUpperCase() : provider.toUpperCase();
+      row.querySelector('small').textContent = cli ? '' : '本机环境变量 ' + prefix + '_API_KEY' +
+        (provider === 'compatible' ? ' 和 '+prefix+'_BASE_URL' : '') + '。该服务将收到此角色的上下文。';
+    }
+    for (const row of document.querySelectorAll('.provider-line')) {
+      row.querySelector('select').onchange = () => renderProvider(row);
+      renderProvider(row);
+    }
+    let displayedModels;
+    function renderLife(lifecycle) {
+      if ($('life-controls').hidden) return;
+      const models = lifecycle?.execution?.models;
+      const running = models && lifecycle.enabled;
+      const toggle = $('life-toggle');
+      toggle.disabled = !models;
+      toggle.value = running ? 'pause' : 'resume';
+      toggle.textContent = running ? '暂停自主生命' : '开启自主生命';
+      $('life-status').textContent = !models ? '请先设置模型' : running ? '自主生命运行中' : '自主生命已暂停';
+      const quotaWait = running && lifecycle.phase === 'quota_wait';
+      if (quotaWait) {
+        const q = lifecycle.quota_remaining;
+        $('life-status').textContent = q
+          ? `自主生命已暂停（5h 剩余 ${q.primary}%，周剩余 ${q.secondary}%），额度恢复后自动继续`
+          : '额度读取失败，自主生命已暂停，稍后自动重试';
+        toggle.textContent = '取消自动恢复';
+      }
+      $('life-status').classList.toggle('free', !running || quotaWait);
+      $('send').disabled = !models || accepting;
+      if (!models) {
+        if (displayedModels === undefined) $('model-settings').open = true;
+        displayedModels = null;
+        return;
+      }
+      const signature = JSON.stringify(models);
+      if (signature === displayedModels) return;
+      displayedModels = signature;
+      for (const [role, profile] of Object.entries(models)) {
+        const fields = $('model-form').elements, key = role.toLowerCase();
+        fields['provider_'+key].value = profile.provider || 'codex';
+        renderProvider(fields['provider_'+key].closest('.provider-line'));
+        if (key === 'a') fields.web_search.checked = Boolean(profile.web_search);
+        if (profile.provider && profile.provider !== 'codex') {
+          fields['api_model_'+key].value = profile.model;
+          continue;
+        }
+        const select = fields['model_'+key];
+        if (!Array.from(select.options).some(option => option.value === profile.model)) {
+          select.add(new Option(profile.model, profile.model));
+        }
+        select.value = profile.model;
+        $('model-form').elements['effort_' + role.toLowerCase()].value = profile.reasoning_effort;
+      }
+      $('model-summary').textContent = '模型设置 · A ' + models.A.model + ' / C ' + models.C.model;
+    }
+
     $('heartbeat').addEventListener('click', async () => {
       $('heartbeat').disabled = true;
       try {
@@ -1311,6 +1830,7 @@
 
     async function refreshAll() {
       const pendingRecordAtStart = pendingReplyRecord;
+      const version = sendVersion;
       try {
         await loadPersonas();
         const [state, dialogue, structs] = await Promise.all([
@@ -1319,7 +1839,8 @@
           api('/api/structures')
         ]);
         renderState(state);
-        if (!streaming) renderDialogue(dialogue);
+        renderLife(structs.heartbeat.lifecycle);
+        if (!streaming && version === sendVersion) renderDialogue(dialogue);
         renderActivityTree(structs.activity_tree);
         renderScheduleTree(structs.schedule_tree);
         
@@ -1336,18 +1857,18 @@
         $('exploration-mode').value = state.exploration?.mode || 'persona';
 
         await loadWorks();
-        showError('');
-
-        // Reset replyPending if no pending turns exist for this conversation
-        const pendingTurns = state.pending_turns || [];
-        const hasPending = pendingTurns.some(t => (t.conversation_id || 'default') === conversationId && t.status === 'pending');
-        if (!hasPending && replyPending && pendingReplyRecord === pendingRecordAtStart) {
-          const received = dialogue.records?.some(record =>
-            record.metadata?.reply_to_user_record_id === pendingReplyRecord);
-          replyPending = false;
-          pendingReplyRecord = null;
-          $('send').disabled = false;
-          $('reply-status').textContent = received ? '' : '本次处理已中止，未收到回复。';
+        if (!streaming && version === sendVersion && pendingReplyRecord === pendingRecordAtStart) {
+          const pending = state.pending_turns.find(turn => turn.conversation_id === conversationId);
+          if (pending) {
+            $('reply-status').textContent = '消息已收到，仍在处理…';
+          } else if (replyPending) {
+            const received = dialogue.records.find(record =>
+              record.metadata?.reply_to_user_record_id === pendingReplyRecord);
+            $('reply-status').textContent = received ? '' : '本次处理已中止，未收到回复。';
+            if (received && $('voice-auto').checked) playSpeech(received);
+          }
+          replyPending = Boolean(pending);
+          pendingReplyRecord = pending?.user_record_id ?? null;
         }
       } catch (err) {
         $('status').textContent = '离线';

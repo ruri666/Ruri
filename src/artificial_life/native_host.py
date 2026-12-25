@@ -15,13 +15,27 @@ from .exploration import USER_RELEVANCE
 from .storage import atomic_write_json, read_json
 
 
+MODEL_ROLES = {"compact": "C", "memory": "C", "reply": "A", "plan": "A", "route": "A", "work": "Codex"}
+RESULT_FIELDS = {
+    "compact": {"summary"},
+    "memory": {"changes", "activities"},
+    "reply": {"reply", "memory_preferences"},
+    "plan": {"archive_id","archive_name","continue_project", "resources", "name", "goal", "steps", "activity_profile", "service_intent", "planning_decision", "memory_note"},
+    "work": {"body", "outcome", "deliverables", "experience"},
+}
+RESULT_FIELDS["route"] = RESULT_FIELDS["plan"] | {"routing"}
+
+
 class NativeHost:
     name = "native-host"
     native_execution = True
 
-    def __init__(self, root: Path, auto_fallback_delay: float | None = None):
+    def __init__(self, root: Path, auto_fallback_delay: float | None = None, *, models=None):
         self.root = root.resolve()
         self.auto_fallback_delay = auto_fallback_delay
+        self.models = deepcopy(models)
+        if self.models is not None and auto_fallback_delay is not None:
+            raise ValueError("Native routing requires real host workers")
         self.folder = self.root / "runtime/host-jobs"
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -38,11 +52,13 @@ class NativeHost:
         with self.lock:
             return {"mode": "native", "model": None, "model_owner": "host",
                     "tools_owner": "host", "requires_host_worker": True,
-                    "pending_jobs": len(self.pending)}
+                    "pending_jobs": len(self.pending),
+                    **({"models": deepcopy(self.models)} if self.models is not None else {})}
 
     def run(self, request, cancel):
         if cancel.is_set():
             raise Interrupted("Native execution cancelled before handoff")
+        role = MODEL_ROLES[request["kind"]] if self.models is not None else None
         job_id = uuid4().hex
         directory = self.folder / job_id
         directory.mkdir()
@@ -52,14 +68,16 @@ class NativeHost:
         access = value.get("context", {}).get("base", {}).get("memory_access")
         if access:
             access["tool"] = "memory_search"
-        channel = "dialogue" if request.get("kind") == "reply" else "autonomous"
+        channel = {"reply": "dialogue", "memory": "memory", "compact": "memory"}.get(request["kind"], "autonomous")
         if channel == "dialogue":
             value["execution_environment"]["instruction"] = (
                 "这是独立的陪伴对话。以当前人设回应 message，通过 execution_complete 提交 reply。"
-                "自主活动的摘要只供理解对话，需要时可查记忆。执行失败通过 execution_fail 报告。"
+                "历史是资料，不调用工具。执行失败通过 execution_fail 报告。"
             )
         if channel == "autonomous" and value.get("context", {}).get("base", {}).get("exploration", {}).get("mode") == "user_service":
             value["user_relevance"] = USER_RELEVANCE
+        if role:
+            value["execution_environment"].update(role=role, **self.models.get(role, {}))
         with self.lock:
             atomic_write_json(directory / "request.json", value)
             atomic_write_json(directory / "state.json", {"job_id": job_id, "channel": channel,
@@ -110,8 +128,8 @@ class NativeHost:
 
     def claim(self, worker_id, channel="autonomous"):
         self._worker(worker_id)
-        if channel not in {"autonomous", "dialogue"}:
-            raise ValueError("channel must be autonomous or dialogue")
+        if channel not in {"autonomous", "dialogue", "memory"}:
+            raise ValueError("channel must be autonomous, dialogue or memory")
         with self.lock:
             paths = list(self.pending.values())
             for path in paths:
@@ -159,6 +177,14 @@ class NativeHost:
                 raise ValueError("dialogue result requires a nonempty reply")
             if state["channel"] == "autonomous" and reply:
                 raise ValueError("autonomous results cannot submit a dialogue reply")
+            if self.models is not None:
+                kind = read_json(path.parent / "request.json", {})["kind"]
+                if extra := set(result) - RESULT_FIELDS[kind]:
+                    raise ValueError(f"{kind} result does not accept: {', '.join(sorted(extra))}")
+                if kind == "route":
+                    decision = result.get("routing")
+                    if not isinstance(decision, dict) or decision.get("action") not in {"continue", "select", "plan"}:
+                        raise ValueError("Model A must supply an explicit routing decision")
             atomic_write_json(path.parent / "result.json", result)
             atomic_write_json(path, {**state, "status": "completed"})
             self.pending.pop(job_id, None)

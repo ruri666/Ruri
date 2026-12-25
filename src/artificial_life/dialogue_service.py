@@ -84,10 +84,11 @@ class DialogueService:
         *,
         conversation_id: str = "default",
         at: datetime | None = None,
+        origin: str | None = None,
     ) -> DialogueResponse:
         prepared = self._validate(text, conversation_id, at)
         with self.agent.lock:
-            turn = self._prepare(prepared[0], prepared[1], prepared[2])
+            turn = self._prepare(*prepared, origin=origin)
         reply, provider, provider_error = self._generate(turn)
         with self.agent.lock:
             return self._finish(turn, reply, provider, provider_error)
@@ -98,6 +99,7 @@ class DialogueService:
         *,
         conversation_id: str = "default",
         at: datetime | None = None,
+        origin: str | None = None,
     ) -> Iterator[DialogueStreamEvent]:
         """Yield start/delta/done events and persist the final response.
 
@@ -106,7 +108,7 @@ class DialogueService:
 
         raw_text, normalized_conversation, moment = self._validate(text, conversation_id, at)
         with self.agent.lock:
-            turn = self._prepare(raw_text, normalized_conversation, moment)
+            turn = self._prepare(raw_text, normalized_conversation, moment, origin=origin)
         try:
             yield DialogueStreamEvent(
                 "start",
@@ -180,18 +182,21 @@ class DialogueService:
         moment = as_utc(at or self.agent.clock.now())
         return text.strip(), normalized_conversation, moment
 
-    def _prepare(self, text: str, conversation_id: str, moment: datetime) -> _PreparedTurn:
+    def _prepare(self, text: str, conversation_id: str, moment: datetime, *, origin: str | None = None) -> _PreparedTurn:
         # Dialogue does not advance autonomous heartbeat or checkpoint activities.
         # Each channel shares committed facts, not execution ownership.
         checkpoint = None
         interrupted_id = checkpoint.get("activity_id") if checkpoint else None
         checkpoint_id = checkpoint.get("checkpoint_id") if checkpoint else None
+        metadata = {"checkpoint_id": checkpoint_id} if checkpoint_id else {}
+        if origin:
+            metadata["origin"] = origin
         user_record = self.agent.conversations.append_user(
             text,
             conversation_id=conversation_id,
             at=moment,
             activity_id=interrupted_id,
-            metadata={"checkpoint_id": checkpoint_id} if checkpoint_id else None,
+            metadata=metadata or None,
         )
         self.agent._sync_raw_memory()
         self.agent._append_dialogue_fact(
@@ -199,7 +204,7 @@ class DialogueService:
             moment,
             {"conversation_id": conversation_id, "record_id": user_record.record_id, "checkpoint_id": checkpoint_id},
         )
-        context = self.agent.build_user_context(conversation_id=conversation_id, now=moment)
+        context = self.agent.build_user_context(conversation_id=conversation_id, now=moment, query=text)
         return _PreparedTurn(moment, conversation_id, user_record, context, checkpoint, interrupted_id, checkpoint_id)
 
     def _generate(self, turn: _PreparedTurn) -> tuple[str, str, str | None]:
@@ -228,8 +233,11 @@ class DialogueService:
         reply: str,
         provider: str,
         provider_error: str | None,
+        user_record_ids=None,
     ) -> DialogueResponse:
         metadata: dict[str, Any] = {}
+        if user_record_ids:
+            metadata["user_record_ids"] = user_record_ids
         metadata["reply_to_user_record_id"] = turn.user.record_id
         if turn.checkpoint_id:
             metadata["checkpoint_id"] = turn.checkpoint_id

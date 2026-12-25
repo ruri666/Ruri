@@ -1,0 +1,9 @@
+{
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-v4-flash",
+  "key_env": "DEEPSEEK_API_KEY",
+  "timeout": 120,
+  "max_tokens": 4096,
+  "json_mode": true,
+  "use_env_proxy": false
+}

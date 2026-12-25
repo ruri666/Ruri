@@ -10,7 +10,7 @@ def input_signature(agent):
     signals = {"exploration": selected,
                "dialogue_refs": [v["source_refs"] for v in exchanges(agent.raw, selected["conversation_id"])],
                "files": {}}
-    for name in ("memory/user_core_memory.md", "memory/core_memory.md", "persona.json", "config/activity-plugins.json"):
+    for name in ("memory/core/user.md", "memory/core/self.md", "persona.json", "config/activity-plugins.json"):
         path = agent.root / name
         signals["files"][name] = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
     return hashlib.sha256(json.dumps(signals, sort_keys=True).encode()).hexdigest()

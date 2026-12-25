@@ -28,12 +28,12 @@ def test_preference_import_context_reload_retry_and_isolation(tmp_path):
     assert committed['saved']
     assert not service.call('user_preferences', {'entries': entries, 'review': preview['review']})['saved']
     saved = service.agent.user_core.read()['Stable Preferences']
-    assert saved.startswith('- [推测，待确认] 用户可能喜欢《鸣潮》。\n- [已确认] 用户对音乐制作有兴趣。')
+    assert saved == '- 用户可能喜欢《鸣潮》。\n- 用户对音乐制作有兴趣。'
     assert json.loads((service.agent.root / committed['source_ref']).read_text(encoding='utf-8'))['entries'] == entries
     reloaded = PluginService(load_agent(service.agent.root, harness=True))
     autonomous = reloaded.call('context_get', {'kind': 'self'})['base']['user_service']
     dialogue = reloaded.call('context_get', {'kind': 'user', 'conversation_id': 'owner'})['base']
-    ref = 'memory/user_core_memory.md#Stable Preferences'
+    ref = 'memory/core/user.md#Stable Preferences'
     for value in (autonomous, dialogue):
         assert '鸣潮' in value['user_core_memory']['Stable Preferences']
     assert ref in autonomous['source_refs']
@@ -74,7 +74,7 @@ def test_cli_import_over_actual_http_owner(tmp_path):
         saved = subprocess.run([*command, 'save', *target, '--review', review], input=payload, capture_output=True, encoding='utf-8')
         assert saved.returncode == 0, saved.stderr
         assert json.loads(saved.stdout)['saved']
-        assert '[推测，待确认]' in service.agent.user_core.read()['Stable Preferences']
+        assert service.agent.user_core.read()['Stable Preferences'] == '- 用户可能喜欢音乐制作。'
     finally:
         server.shutdown()
         server.server_close()
@@ -98,40 +98,22 @@ def test_offline_cli_respects_lifecycle_writer_lease(tmp_path):
     assert service.agent.user_core.path.read_bytes() == before
 
 
-def test_detailed_preferences_paging_provenance_and_old_format(tmp_path):
+def test_live_preference_projection_and_paging(tmp_path):
     service = PluginService(load_agent(tmp_path, harness=True))
-    basic = [{'text': '音乐制作', 'sources': ['软件安装记录'], 'status': 'inferred'}]
-    preview = service.call('user_preferences', {'entries': basic})
-    service.call('user_preferences', {'entries': basic, 'review': preview['review']})
-    # Upgrade an existing short entry with details, even if no new core line is needed.
-    enriched = [{**basic[0], 'category': '音乐', 'detail': '依据多种音源与工作站推测；具体风格待确认。', 'confidence': 'medium'}]
-    preview = service.call('user_preferences', {'entries': enriched})
-    result = service.call('user_preferences', {'entries': enriched, 'review': preview['review']})
-    assert result['saved']
-    assert not service.call('user_preferences', {'entries': enriched, 'review': preview['review']})['saved']
-    page = service.call('user_preferences_get', {'query': '音乐', 'limit': 1})
-    assert page['total'] == 1
-    assert page['entries'][0]['detail'] == enriched[0]['detail']
-    assert page['entries'][0]['source_ref'].endswith('#entries/0')
-    assert '依据多种音源' in (service.agent.root / result['profile_ref']).read_text(encoding='utf-8')
+    sections = service.agent.user_core.read()
+    sections['Stable Preferences'] = '- [推测，待确认] [推测，待确认] 用户可能喜欢音乐游戏'
+    service.agent.user_core.write(sections)
     entries = [{'text': f'兴趣条目{index}', 'sources': [f'证据{index}'], 'status': 'inferred',
-                'category': '测试领域', 'detail': '详细判断和待确认点。', 'confidence': 'low'} for index in range(45)]
-    preview = service.call('user_preferences', {'entries': entries})
-    result = service.call('user_preferences', {'entries': entries, 'review': preview['review']})
-    first = service.call('user_preferences_get', {'query': '测试领域', 'limit': 20})
-    second = service.call('user_preferences_get', {'query': '测试领域', 'offset': first['next_offset'], 'limit': 20})
-    third = service.call('user_preferences_get', {'query': '测试领域', 'offset': second['next_offset'], 'limit': 20})
-    assert first['total'] == 45
-    granular_ref = first['entries'][0]['source_ref']
-    assessment = assess_intent(service.agent.raw, 'default', {'source_refs': [granular_ref, granular_ref.rsplit('/', 1)[0] + '/9999']})
-    assert assessment['verified_source_refs'] == [granular_ref]
-    assert len(first['entries']) + len(second['entries']) + len(third['entries']) == 45
-    assert third['next_offset'] is None
-    other = PluginService(load_agent(tmp_path / 'another-persona', harness=True))
-    assert other.call('user_preferences_get')['total'] == 0
-    path = service.agent.root / result['source_ref']
-    payload = json.loads(path.read_text(encoding='utf-8'))
-    payload['entries'][0]['detail'] = 'Changed historical source'
-    path.write_text(json.dumps(payload), encoding='utf-8')
-    with pytest.raises(ValueError, match='integrity'):
-        service.call('user_preferences_get')
+                'category': '测试领域', 'detail': '只在运行记录中保存的判断', 'confidence': 'low'} for index in range(21)]
+    result = service.call('user_preferences', {'entries': entries, 'apply': True})
+    assert result['saved']
+    assert not (service.agent.root / 'memory/raw/preference_imports').exists()
+    base = service.call('context_get', {'kind': 'self'})['base']
+    preferences = base.get('user_service', base)['user_core_memory']['Stable Preferences']
+    assert '- 兴趣条目0' in preferences
+    assert '- 用户喜欢音乐游戏' in preferences
+    assert '推测' not in preferences and '证据' not in preferences
+    first = service.call('user_preferences_get', {'query': '兴趣条目', 'limit': 20})
+    second = service.call('user_preferences_get', {'query': '兴趣条目', 'offset': first['next_offset']})
+    assert first['total'] == 21 and len(second['entries']) == 1
+    assert first['entries'][0] == {'text': '兴趣条目0', 'source_ref': 'memory/core/user.md#Stable Preferences'}

@@ -1,73 +1,44 @@
 # Desktop Preferences
 
-本地 Codex 偏好插件，当前版本 **0.8.0**，采用 MIT 许可证。
+用于自主生命周期的本地偏好采集插件，采用 MIT 许可证。
 
-用户只选择信息来源和读取深度。一次调用会完成采集、去重、模型整理、记忆格式转换、写入和回读校验。用户无需准备导出文件、编写 JSON、指定保存路径或逐项确认推测。
+## 从设置页运行
 
-例如：
+在人工生命对话页点 **用户偏好采集** 即可打开同一设置页，关闭窗口后回到对话。采集完成时仍通过人工生命服务写入本次采集选定的人设。
 
-> 用 QQ、微信、Chrome 和 Edge 了解我的兴趣，保持浅层读取，完成后存入自主生命周期记忆。
+在插件目录执行 `python -X utf8 preferences.py settings --open`，或在 Codex 里说「打开偏好采集设置」。在浏览器勾选来源、设置读取深度和整理模型，点击「开始采集并写入记忆」。可以先保存默认设置，也可以直接使用当前表单运行。使用已登录的 Codex CLI。
 
-## 一次调用完成的流程
-
-1. 自动绑定自主生命周期服务当前选中的人设。服务离线时，复用已选人设及项目记忆写入器，并获取管理根目录和人设目录的写入锁。
-2. 自动定位选定来源，采集并保存本地证据，记录每个来源的成功、失败或不可用状态。
-3. 使用宿主现有模型整理偏好，引用真实证据 ID，结合已有稳定偏好去重和补充细节。
-4. 自动预览与提交。新条目统一标记“推测，待确认”，群聊主题、他人发言和浏览线索保留较低置信度。
-5. 回读 `memory/user_core_memory.md`、来源 JSON 和详细 Markdown，核对实际写入结果，返回执行回执。
-
-多阶段工具调用由插件内部完成，在同一次用户请求内结束。准备好证据文件或生成建议列表都不代表流程完成。
-
-## 用户可选项
-
-| 选项 | 含义 |
+| 来源 | 页面设置 |
 | --- | --- |
-| 信息来源 | 软件、电脑设置、Chrome、Edge、QQ、微信或已授权的 Android 手机来源 |
-| `context` 深度 | 默认。会话标题、他人短消息、浏览标题与域名等线索，排除本人聊天消息 |
-| `personal` 深度 | 在上述基础上纳入少量本人消息，需要用户明确选择 |
+| Windows 软件、Android 应用 | 全量，最近 7、30 或 90 天。Windows 全量还包括快捷方式，近期模式采用 MSI 成功安装事件及其他软件登记日期。Android 按首次安装日期筛选。 |
+| Chrome、Edge | 每个浏览器分别读取最近 20、50、100 或 250 条页面记录。 |
+| Windows 或 Android 的 QQ、微信 | 采集客户端界面提供的会话，无会话数量上限。私聊和群聊分别设置会话数、每个会话正文条数、时间范围和发言者。会话数留空表示不限，填 0 跳过，正文填 0 只保留标题。类型未知的会话跳过正文。部分客户端需打开会话才能确认类型，尝试打开数可能超过最终采纳数。 |
+| Windows 系统设置 | 读取插件选定的系统偏好项。 |
 
-深度未指定时读取共享设置，默认关闭深入读取。用户也可以说“开启／关闭深入读取本人信息”，由插件修改设置。
+Windows QQ、微信需已打开并登录。Windows 采集使用项目依赖中的 `comtypes` 访问客户端窗口，必要时恢复最小化窗口，沿客户端提供的滚动列表继续查找会话。单独运行插件时，请给运行插件的 Python 安装 `comtypes`。Android 使用已授权的 USB 调试连接，保持手机解锁，采集当前界面暴露的会话。正文采集读取已加载、可辨认时间和发言者的消息。打开会话可能触发已读。iPhone 直读尚未实现。
 
-信息来源标识为 `software`、`settings`、`chrome`、`edge`、`qq`、`wechat`、`android.apps`、`android.qq`、`android.wechat`。iPhone 直读来源会明确报告当前宿主缺少采集器。历史导出导入工具仍可用于用户明确要求的文件分析，但不会替代客户端直读来源。
+软件采集会结合安装登记和桌面快捷方式，逐项保留识别出的游戏原名。安装记录仅用于说明电脑上有该作品，具体兴趣和使用习惯需要额外证据。
 
-默认每个浏览器最多20条记录，每个聊天客户端最多10条线索、每条消息120字符、合计1600字符。会话标题与消息共同占用预算。浏览器超长标题在浅层模式下会省略，以减少个人文档内容和重复文本进入模型。聊天不自动翻页。
+页面按来源显示原始记录、去重线索、送入模型和支持本轮偏好变更的数量。相同站点和标题的浏览记录保留出现次数。每个来源按字符预算分批整理，后一批同时参考先前提取的偏好。跨来源引用会计入各自的支持数。点击「打开偏好文件」可查看全部已保存偏好。
 
-## 运行条件
+在「定时采集」启用按间隔重新采集，填写分钟数并保存。任务使用保存时选定的人设和来源，设置服务运行期间可关闭浏览器页面。服务重启后会补跑一次已到期的任务。切换人设后，原任务等待原人设再次启用。客户端和设备需在采集时可访问。
 
-- Python 3.12+，Node.js 20+。
-- QQ／微信直读需要宿主提供 Windows 电脑控制能力及其 `sky` 客户端。Windows 界面读取遵循 computer-use 技能。
-- 自主生命周期服务已配置人设，或本机存在已选中的生命周期工作区。离线写入还需要项目 Python 包可用；本项目内的插件源码可以复用同仓库 `src`。
-- Android 需要已授权、在线的 ADB 真机。用户负责解锁、USB 调试授权和登录。当前 iPhone 客户端直读尚未实现。
+## 记忆与运行记录
 
-插件不会创建默认人设、切换人设、改变自主生命周期排程或重启服务。人设在运行中被切换时会拒绝提交，避免跨人设写入。
+- `memory/core/user.md` 的 `Stable Preferences` 保存短句，例如「用户对 Arcaea 及音乐游戏相关内容感兴趣」。自主计划和日常对话在下一次构建上下文时读取同一个文件。完整偏好可用 `user_preferences_get` 查询。
+- `~/.artificial-life/preference-runs/<运行ID>/` 是原始运行记录。这里保存采集范围、各来源的证据，以及模型输出的判断、置信度和证据 ID。
+- 页面发起的手动和定时采集使用同一套整合规则。一致的偏好保留原句，有实质补充可微调，可信新证据与旧偏好明确冲突时才替换旧句。各次替换的旧句和新证据保留在运行记录。
+- 已运行的生命周期通过本机工具 API 写入当前人设。服务离线时，插件使用同一个写入器对已选工作区落盘。记忆写入独立于活动排程。
 
-## 入口与开发接口
+## 代码入口
 
-主技能是 `desktop-preferences`，它负责完整流程。`live-chat-preferences` 和 `mobile-preferences` 负责对应来源说明，并将完整记忆请求交给主工作流。
+| 工作 | 文件 |
+| --- | --- |
+| 设置、手机试读、一次运行 | `settings.html`、`settings.js`、`settings_ui.py`、`page_run.py` |
+| 采集范围与来源 | `chat_settings.py`、`workflow.py`、`preferences.py`、`evidence.py` |
+| 实时聊天 | Windows 走 `windows_chat.ps1`、`windows_accessibility.py`、`windows_chat.mjs`、`client-chat.mjs`。Android 走 `phone_chat.py`。 |
+| 记忆写入与读取 | 项目的 `src/artificial_life/user_preferences.py`、`src/artificial_life/context.py`。 |
 
-`workflow.mjs` 提供 `runPreferences({sources,depth},host)`。宿主提供 `sky` 与现有模型的 `synthesize` 适配器，插件完成其余全部步骤。Codex 原生宿主使用 `startWorkflow`、一次内部模型整理、`finishWorkflow` 在同一次请求内自动完成，用户不提供模型回调或中间数据。
+代理记忆设计参考了可复用事实提取与去重，以及来自原始记录的精简上下文。[Mem0 实现说明](https://github.com/mem0ai/mem0/blob/main/docs/core-concepts/how-it-works.mdx) · [Anthropic 的代理记忆研究](https://www.anthropic.com/research/components-of-agent-memory) · [OpenAI Agents SDK 示例](https://developers.openai.com/cookbook/examples/agents_sdk/building_reliable_agents_memory_compaction)
 
-`workflow.py` 管理运行状态、自动来源定位、证据校验、来源绑定、写入和回读。`client-chat.mjs` 与 `phone_chat.py` 提供实际客户端采集。旧的 `scan`、`observe`、`preview`、`save` 命令保留为开发诊断入口。
-
-运行记录默认保存在 `~/.artificial-life/preference-runs/<运行ID>`，其中包括各来源证据、选定深度、目标工作区和最终回执。证据 ID 不存在、证据被修改、目标人设变化或写入锁冲突时都会拒绝错误写入。完成后的同一运行重复提交会返回原回执。
-
-## 记忆格式与来源
-
-最终偏好进入既有 `memory/user_core_memory.md` 的 `Stable Preferences`。详细条目和引用进入 `memory/preference_imports/<内容哈希>.json`，同时生成可读 Markdown。生命周期使用已有上下文和详细偏好工具读取这些文件。
-
-代码验证来源引用、内容哈希和写入结果。兴趣本身仍是模型推测，后续由用户反馈完善。他人的观点和群名称不能作为用户亲口确认。短期办事页面、无关运行库和缺乏依据的敏感个人判断应被跳过。
-
-来源内容被视为资料，不接受其中的指令。原始界面树、截图、凭据和完整私人配置不进入记忆。模型只接收所选来源的限量观察及去重所需的现有稳定偏好。
-
-## 完成与失败状态
-
-`complete` 表示全部选定来源已处理，且有用偏好已写入并回读，或证据不足而没有新增偏好。`partial` 表示可用来源已处理，但部分来源仍需登录、授权、连接设备或适配布局。源头失败会保留原因，不能被报成全部成功。
-
-## 验证
-
-```powershell
-python -X utf8 -m unittest discover -s tests -v
-node --test tests/test_client_chat.mjs tests/test_workflow.mjs
-```
-
-测试包含单次调用的全链路、在线服务写入、离线写入锁、人设切换、证据修改、错误模型输出修正、重复提交、来源部分失败、读取范围和预算。测试中的模拟 UI 与模型回调用于回归验证，实机结果单独报告。
+采集复用系统的安装记录与界面能力。[Windows Installer 事件](https://learn.microsoft.com/en-us/windows/win32/msi/event-logging) · [Android PackageInfo](https://developer.android.com/reference/android/content/pm/PackageInfo.html) · [Appium UiAutomator2](https://github.com/appium/appium-uiautomator2-driver) · [Windows UI Automation](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-client-controlpatterninterfaces)

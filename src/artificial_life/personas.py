@@ -18,10 +18,37 @@ from .storage import atomic_write_json, atomic_write_text, read_json
 LOCAL_TZ = timezone(timedelta(hours=8))
 
 
+def legacy_work(receipt: Path, workspace: Path) -> Path:
+    """Find the original file named and hashed in an older autonomous work receipt."""
+    if receipt.parent != workspace / "works/autonomous" or receipt.suffix != ".md":
+        return receipt
+    text = receipt.read_text(encoding="utf-8-sig", errors="replace")
+    reference = re.match(r"^(?:#{1,6} )?已[^：\n]*核验[^：\n]*：(.+)$", text, re.MULTILINE)
+    digest = re.search(r"SHA-256=([0-9a-f]{64})\b", text, re.IGNORECASE)
+    if not reference or not digest:
+        return receipt
+    runs = (Path.home() / ".artificial-life/runs").resolve()
+    source = Path(reference[1].strip()).resolve()
+    if not source.is_relative_to(runs):
+        return receipt
+    parts = source.relative_to(runs).parts
+    if (len(parts) == 3 and parts[1] == "works"
+            and re.fullmatch(re.escape(workspace.name) + r"-\d{8}-\d{6}", parts[0])
+            and source.suffix.lower() in {".md", ".txt"} and source.is_file()
+            and hashlib.sha256(source.read_bytes()).hexdigest() == digest[1].lower()):
+        return source
+    return receipt
+
+
+def work_article(text: str) -> str:
+    _, section, body = text.partition("\n## body\n")
+    return body.partition("\n## outcome\n")[0].strip() if section else text
+
+
 def resolve_workspace(root, persona_id=None, persona=None):
     root = Path(root).resolve()
     mgr = PersonaManager(root)
-    mgr.ensure_layout()
+    mgr.ensure_layout(create_default=persona_id is None)
     if persona_id is None:
         if persona is not None:
             raise ValueError("persona requires persona_id")
@@ -61,7 +88,7 @@ class PersonaManager:
         self.config_dir = self.base_root / "config"
         self.active_file = self.config_dir / "active_persona.json"
 
-    def ensure_layout(self) -> None:
+    def ensure_layout(self, *, create_default=True) -> None:
         """Ensure the personas directory exists and migrate legacy root if needed."""
         self.personas_dir.mkdir(parents=True, exist_ok=True)
         self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -81,13 +108,17 @@ class PersonaManager:
             target_dir.mkdir(parents=True, exist_ok=True)
             # Copy contents into target_dir
             for item in self.base_root.iterdir():
-                if item.name in {"personas", "runtime", ".writer.lock", "personas.json"}:
+                if item.name in {"personas", "runtime", ".writer.lock", "personas.json", "memory"}:
                     continue
                 dest = target_dir / item.name
                 if item.is_dir():
                     shutil.copytree(item, dest, dirs_exist_ok=True)
                 elif item.is_file():
                     shutil.copy2(item, dest)
+
+            legacy_memory = self.base_root / "memory"
+            if legacy_memory.is_dir():
+                legacy_memory.rename(target_dir / "memory")
 
             definition = (
                 "我是林灯，一位日常幻想轻小说作者。姓名与职业是本会话创作角色设定，不是真实人物经历。"
@@ -102,7 +133,7 @@ class PersonaManager:
                 "created_at": datetime.now(timezone.utc).isoformat()
             })
             atomic_write_json(self.active_file, {"active": target_id})
-        elif not any(self.personas_dir.iterdir()):
+        elif create_default and not any(self.personas_dir.iterdir()):
             # Fresh initialization of a default persona
             self.create_persona(
                 target_id,
@@ -118,13 +149,13 @@ class PersonaManager:
     def get_active_persona_id(self) -> str:
         data = read_json(self.active_file, {})
         active = data.get("active")
-        if active and (self.personas_dir / active).exists():
+        if active and (self.personas_dir / active / "persona.json").is_file():
             return active
-        personas = self.list_personas()
-        if personas:
-            self.set_active_persona_id(personas[0]["id"])
-            return personas[0]["id"]
-        return "lindeng"
+        for folder in sorted(self.personas_dir.iterdir()):
+            if (folder / "persona.json").is_file():
+                self.set_active_persona_id(folder.name)
+                return folder.name
+        raise ValueError("尚未创建角色")
 
     def set_active_persona_id(self, persona_id: str) -> None:
         target = self.personas_dir / persona_id
@@ -135,8 +166,10 @@ class PersonaManager:
     def get_workspace(self, persona_id: str | None = None) -> Path:
         pid = persona_id or self.get_active_persona_id()
         workspace = self.personas_dir / pid
-        if not workspace.exists():
-            workspace.mkdir(parents=True, exist_ok=True)
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", pid)
+                or workspace.resolve() != workspace
+                or read_json(workspace / "persona.json", {}).get("id") != pid):
+            raise ValueError(f"人格 '{pid}' 不存在")
         return workspace
 
     def list_personas(self) -> list[dict[str, Any]]:
@@ -170,7 +203,7 @@ class PersonaManager:
             })
         return results
 
-    def create_persona(self, persona_id: str, name: str, definition: str) -> dict[str, Any]:
+    def create_persona(self, persona_id: str, name: str, definition: str, memory_from: str = "") -> dict[str, Any]:
         persona_id = persona_id.strip()
         name = name.strip() or persona_id
         definition = definition.strip()
@@ -180,29 +213,36 @@ class PersonaManager:
             raise ValueError("核心人设描述不能为空")
 
         workspace = self.personas_dir / persona_id
-        if workspace.exists() and any(workspace.iterdir()):
+        if workspace.exists():
             raise ValueError(f"人格 '{persona_id}' 已存在")
 
-        workspace.mkdir(parents=True, exist_ok=True)
-        profile = {
-            "version": 1,
-            "id": persona_id,
-            "name": name,
-            "definition": definition,
-            "created_at": datetime.now(timezone.utc).isoformat()
-        }
-        atomic_write_json(workspace / "persona.json", profile)
+        source = self.get_workspace(memory_from) / "memory" if memory_from else None
+        workspace.mkdir(parents=True)
+        try:
+            if source:
+                shutil.copytree(source, workspace / "memory")
+            profile = {
+                "version": 1,
+                "id": persona_id,
+                "name": name,
+                "definition": definition,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+            atomic_write_json(workspace / "persona.json", profile)
 
-        # Initialize the persistent agent in this workspace
-        from .persistent_agent import PersistentLifeAgent
-        from .runtime import RuntimeConfig
-        from .plugin import HarnessProvider
+            # Initialize the persistent agent in this workspace
+            from .persistent_agent import PersistentLifeAgent
+            from .runtime import RuntimeConfig
+            from .plugin import HarnessProvider
 
-        PersistentLifeAgent.initialize(
-            workspace,
-            provider=HarnessProvider(),
-            config=RuntimeConfig(persona=definition)
-        )
+            PersistentLifeAgent.initialize(
+                workspace,
+                provider=HarnessProvider(),
+                config=RuntimeConfig(persona=definition)
+            )
+        except Exception:
+            shutil.rmtree(workspace)
+            raise
         return profile
 
     def update_persona(self, persona_id: str, definition: str, name: str | None = None) -> dict[str, Any]:
@@ -234,16 +274,6 @@ class PersonaManager:
             manifest = read_json(manifest_path, {})
             manifest["persona"] = definition
             atomic_write_json(manifest_path, manifest)
-
-        # Update core memory markdown
-        core_path = workspace / "memory" / "core_memory.md"
-        if core_path.exists():
-            from .core_memory import CoreMemoryStore, DEFAULT_CORE
-            store = CoreMemoryStore(core_path, title="Core Memory", defaults=DEFAULT_CORE)
-            sections = store.read()
-            sections["Identity"] = definition
-            sections["Persona"] = definition
-            store.write(sections)
 
         return profile
 
@@ -289,17 +319,13 @@ class PersonaManager:
         if len(personas) <= 1:
             raise ValueError("至少需要保留一个人格，无法删除唯一个人格")
 
+        if not persona_id:
+            raise ValueError("请指定要删除的角色")
         workspace = self.get_workspace(persona_id)
-        if not workspace.exists():
-            raise ValueError(f"人格 '{persona_id}' 不存在")
-
-        shutil.rmtree(workspace, ignore_errors=True)
-
-        # If deleted active persona, switch to another remaining one
-        if self.get_active_persona_id() == persona_id:
-            remaining = [p for p in self.list_personas() if p["id"] != persona_id]
-            if remaining:
-                self.set_active_persona_id(remaining[0]["id"])
+        active = self.get_active_persona_id()
+        shutil.rmtree(workspace)
+        if active == persona_id:
+            self.set_active_persona_id(next(p["id"] for p in personas if p["id"] != persona_id))
 
     def get_works_by_date(self, persona_id: str | None = None) -> dict[str, Any]:
         """Collect all works/deliverables in workspace, extract readable titles, and group by day."""
@@ -324,8 +350,9 @@ class PersonaManager:
             # Extract human-readable title and clean excerpt
             title = ""
             excerpt = ""
+            source = legacy_work(file_path, workspace)
             try:
-                content = file_path.read_text(encoding="utf-8", errors="replace")
+                content = source.read_text(encoding="utf-8-sig", errors="replace")
                 lines = [l.strip() for l in content.splitlines() if l.strip() and not l.strip().startswith("<!--")]
                 if lines:
                     candidate = lines[0]
@@ -345,15 +372,17 @@ class PersonaManager:
                 if not excerpt and content:
                     clean_content = re.sub(r"[#*`>]+", "", content).strip()
                     excerpt = clean_content[:180].strip()
+                if source != file_path:
+                    excerpt = " ".join(work_article(content).split())[:180]
             except Exception:
                 pass
 
             if not title:
-                title = file_path.stem
+                title = source.stem
 
-            size_kb = max(0.1, round(stat.st_size / 1024, 1))
+            size_kb = max(0.1, round(source.stat().st_size / 1024, 1))
             items.append({
-                "name": file_path.name,
+                "name": source.name,
                 "title": title,
                 "path": rel_path,
                 "date": date_str,

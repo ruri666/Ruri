@@ -7,10 +7,17 @@ description: Manage and debug the Artificial Life (ai-companion-new) portable me
 
 Use this skill when interacting with the `ai-companion-new` (Artificial Life) companion engine.
 
+## Open the interactive panel
+
+When the user asks to open the Artificial Life panel in Codex, run `.\start-life.cmd`
+from the project root and use the local page at `http://127.0.0.1:8771/`.
+In the dialogue page, the user can save models A and B, then use **开启自主生命**
+and **暂停自主生命** to control autonomous activity independently of dialogue.
+
 ## Overview
 - **Web UI & Debugging Endpoint**: `http://127.0.0.1:8771/`
 - **Engine**: Native Host (`--engine native`)
-- **Host Agent**: The existing host agent and its configured model
+- **Host Agent**: Codex CLI, with A and B chosen by the user in the panel
 - **Data Root**: `~/.artificial-life/native` by default, or the service's configured `--root`
 
 ## Primary Tools

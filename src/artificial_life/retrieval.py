@@ -183,7 +183,7 @@ class FileTreeRetriever:
         from .text_tree import TextTreeStore
 
         title = {"activity": "Activity Memory", "temporal": "Temporal Memory", "conversation": "Conversation Memory"}[tree_type]
-        return TextTreeStore(self.root / f"{tree_type}_memory.md", tree_type, title).load()
+        return TextTreeStore(self.root / f"trees/{tree_type}.md", tree_type, title).load()
 
     def _resolve_node_raw(self, node: TreeNode) -> list[RawRecord]:
         records: list[RawRecord] = []

@@ -28,10 +28,10 @@ class WorkflowTests(unittest.TestCase):
         self.observation = record('software', 'Example Music Tool', 'installed program')
         self.report = {'schema': 'preference-evidence/v1', 'status': 'sampled', 'deep_personal_reading': False, 'observations': [self.observation]}
 
-    def start(self, sources=None):
+    def start(self, sources=None, *, integrate=False):
         with patch('workflow.request', side_effect=URLError('offline')), patch('workflow.collect_source', return_value=self.report):
             start = workflow.begin(sources or ['software'], base=self.base, endpoint='http://127.0.0.1:1', runs_root=self.root / 'runs')
-            ready = workflow.prepare(start['run'])
+            ready = workflow.prepare(start['run'], integrate=integrate)
         return ready
 
     def draft(self):
@@ -55,6 +55,22 @@ class WorkflowTests(unittest.TestCase):
             self.finish(ready['run'], self.draft())
         self.assertEqual(self.agent.user_core.path.read_bytes(), before)
 
+    def test_saved_scope_selects_sources_and_blocks_body_from_outside_window(self):
+        settings = {'sources': ['qq'], 'deep_personal_reading': True, 'chat_content': True, 'chat_minutes': 60}
+        with patch('workflow.request', side_effect=URLError('offline')), patch('workflow.read_settings', return_value=settings):
+            start = workflow.begin(base=self.base, endpoint='http://127.0.0.1:1', runs_root=self.root / 'runs')
+        directory = Path(start['run'])
+        manifest = json.loads((directory / 'run.json').read_text(encoding='utf-8'))
+        self.assertEqual(list(manifest['sources']), ['qq'])
+        self.assertEqual(manifest['depth'], 'personal')
+        self.assertEqual(manifest['chat_policy']['minutes'], 60)
+        stale = record('user-message', '本人发言', 'fake row', excerpt='excluded',
+                       message_at='2000-01-01T00:00:00+00:00')
+        workflow.save_json(directory / 'evidence/qq.json',
+                           {**self.report, 'deep_personal_reading': True, 'observations': [stale]})
+        with self.assertRaisesRegex(ValueError, 'outside the selected time window'):
+            workflow.prepare(directory)
+
     def test_invalid_model_output_can_be_corrected_without_recapturing(self):
         ready = self.start()
         invalid = self.draft()
@@ -64,6 +80,30 @@ class WorkflowTests(unittest.TestCase):
         result = self.finish(ready['run'], self.draft())
         self.assertTrue(result['readback_verified'])
         self.assertEqual(self.finish(ready['run'], []), result)
+
+    def test_page_integrates_conflict_and_addition_with_source_and_preserves_other_lines(self):
+        core = self.agent.user_core.read()
+        core['Stable Preferences'] = '- 用户使用旧版音乐工具。\n- 用户喜欢看电影。'
+        self.agent.user_core.write(core)
+        ready = self.start(integrate=True)
+        update = {**self.draft()[0], 'text': '用户使用新版音乐工具。', 'replaces': ['用户使用旧版音乐工具。']}
+        addition = {**self.draft()[0], 'replaces': []}
+        with patch('workflow.request', side_effect=URLError('offline')):
+            saved = workflow.finalize(ready['run'], [update, addition], integrate=True)
+            self.assertEqual(workflow.finalize(ready['run'], [], integrate=True), saved)
+        self.assertEqual(saved['removed'], update['replaces'])
+        self.assertEqual(self.agent.user_core.read()['Stable Preferences'],
+                         '- 用户关注音乐制作。\n- 用户使用新版音乐工具。\n- 用户喜欢看电影。')
+        journal = json.loads((Path(ready['run']) / 'run.json').read_text(encoding='utf-8'))
+        self.assertEqual(journal['entries'][0]['sources'], [self.observation['id']])
+
+    def test_page_does_not_apply_merge_to_a_stale_snapshot(self):
+        ready = self.start(integrate=True)
+        self.agent.merge_user_core('Stable Preferences', '- 用户喜欢看电影。')
+        with patch('workflow.request', side_effect=URLError('offline')):
+            with self.assertRaisesRegex(ValueError, 'changed during collection'):
+                workflow.finalize(ready['run'], [{**self.draft()[0], 'replaces': []}], integrate=True)
+        self.assertIn('喜欢看电影', self.agent.user_core.read()['Stable Preferences'])
 
     def test_manager_lease_prevents_offline_second_writer(self):
         ready = self.start()
@@ -94,11 +134,11 @@ class WorkflowTests(unittest.TestCase):
         with patch('workflow.request', side_effect=URLError('offline')), patch('workflow.collect_source', return_value=self.report):
             start = workflow.begin(['software'], base=manager, endpoint='http://127.0.0.1:1', runs_root=self.root / 'runs')
             ready = workflow.prepare(start['run'])
-        before = (other / 'memory/user_core_memory.md').read_bytes()
+        before = (other / 'memory/core/user.md').read_bytes()
         active.write_text('{"active":"other"}', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'persona changed'):
             self.finish(ready['run'], self.draft())
-        self.assertEqual((other / 'memory/user_core_memory.md').read_bytes(), before)
+        self.assertEqual((other / 'memory/core/user.md').read_bytes(), before)
 
     def test_online_service_owns_commit_and_context_reads_it(self):
         service = PluginService(self.agent)
@@ -114,7 +154,7 @@ class WorkflowTests(unittest.TestCase):
             result = workflow.finalize(ready['run'], self.draft())
             self.assertTrue(result['readback_verified'])
             context = service.call('context_get', {'kind': 'self'})
-            self.assertIn('用户可能关注音乐制作。', context['base']['user_service']['user_core_memory']['Stable Preferences'])
+            self.assertIn('用户关注音乐制作。', context['base']['user_service']['user_core_memory']['Stable Preferences'])
         finally:
             server.shutdown()
             server.server_close()

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "artificial-life": {
+      "command": "C:\\D\\code\\ai-companion-new\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "artificial_life.mcp_server",
+        "--connect",
+        "http://127.0.0.1:8771"
+      ]
+    }
+  }
+}

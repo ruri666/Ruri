@@ -22,6 +22,7 @@ class ContextConfig:
     recent_day_count: int = 0
     recent_episode_count: int = 1
     recent_agent_raw_chars: int = 600
+    # Compatibility for old config objects. Continuity reads config/dialogue-budget.json.
     recent_user_raw_chars: int = 1800
     ancestor_summary_chars: int = 120
     leaf_summary_chars: int = 320
@@ -55,8 +56,8 @@ class ContextBuilder:
         self.temporal = temporal or TemporalMemory(self.root, raw_memory=self.raw)
         self.conversations = conversations or ConversationMemory(self.root, raw_memory=self.raw)
         self.retriever = FileTreeRetriever(self.root, raw_memory=self.raw)
-        self.core = CoreMemoryStore(self.root / "core_memory.md", title="Core Memory", defaults=DEFAULT_CORE)
-        self.user_core = CoreMemoryStore(self.root / "user_core_memory.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
+        self.core = CoreMemoryStore(self.root / "core/self.md", title="Core Memory", defaults=DEFAULT_CORE)
+        self.user_core = CoreMemoryStore(self.root / "core/user.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
         self.config = config or ContextConfig()
 
     def build_self(
@@ -74,19 +75,22 @@ class ContextBuilder:
         temporal = self.temporal.active_path(now)
         base["temporal_active_path"] = self._tree_path(temporal, "temporal")
         base["autonomous_activity_status"] = [self._activity_view(a, summary=False) for a in path]
-        base["recent_dialogue_updates"] = self._committed_dialogue_updates()
         from .exploration import settings, exchanges
         exploration = settings(self.root.parent)
         base["exploration"] = exploration
+        owner = exploration["conversation_id"] if (self.root.parent / "persona.json").exists() else None
+        base["recent_dialogue_updates"] = self._committed_dialogue_updates(owner)
+        self._long_term(base, exploration["conversation_id"])
+        user_memory = brief_core(self.user_core.read())
+        preference_ref = "memory/core/user.md#Stable Preferences"
         if exploration["mode"] == "user_service":
             evidence = [brief_exchange(v) for v in exchanges(self.raw, exploration["conversation_id"])[-5:]]
             base["user_service"] = {
                 "conversation_id": exploration["conversation_id"],
-                "user_core_memory": brief_core(self.user_core.read()),
-                "preference_memory_access": {"tool": "user_preferences_get", "instruction": "核心偏好是概览；详细兴趣、依据、置信度与待确认点可按query检索，按next_offset分页。"},
+                "user_core_memory": user_memory,
                 "committed_exchanges": evidence,
                 "source_refs": [r for v in evidence for r in v["source_refs"]] +
-                    (["memory/user_core_memory.md#Stable Preferences"] if self.user_core.read()["Stable Preferences"].strip() else []),
+                    ([preference_ref] if "Stable Preferences" in user_memory else []),
                 "recent_results": self._shared_work(exploration["conversation_id"]),
                 "interpretation": "历史是线索，不是当前任务或授权；推测需要与事实区分。",
             }
@@ -96,6 +100,11 @@ class ContextBuilder:
             base["temporal_active_path"] = self._tree_path(temporal, "temporal", summaries=False)
             base["autonomous_activity_status"] = [v for v in base["autonomous_activity_status"]
                 if self._visible_activity(v["activity_id"], exploration["conversation_id"])]
+        elif user_memory:
+            base["user_core_memory"] = user_memory
+        if "Stable Preferences" in user_memory:
+            base["user_core_source_refs"] = [preference_ref]
+            base["preference_memory_access"] = {"tool": "user_preferences_get"}
         recent_raw = self._activity_raw(leaf_id)[-1:] if leaf_id else []
         siblings = self.activities.plan_snapshot(leaf_id) if leaf_id else []
         roots = [a for a in self.activities.all() if a.parent_activity is None
@@ -126,34 +135,37 @@ class ContextBuilder:
         state = _state_dict(current_state)
         base = self._base(state, now)
         base["conversation_id"] = conversation_id
-        # Mixed time rollups are never dialogue content. The conversation
-        # branch below carries only its own source-backed leaf summary.
-        base["temporal_active_path"] = self._tree_path(self.temporal.active_path(now), "temporal", summaries=False)
-        base["conversation_timeline_current_path"] = self._tree_path(self.conversations.active_path(now), "conversation", summaries=False)
+        from .continuity import history, recall
+        from .memory_review import readable_result
+        from .exploration import settings
+        owner = conversation_id or "default"
+        entries = self._long_term(base, owner)
+        for key in ("memory_access", "environment", "activity_disposition"):
+            base.pop(key, None)
         path = self.activities.active_path(current_activity_id)
-        base["autonomous_activity_status"] = [self._activity_view(a, summary=False) for a in path
+        base["autonomous_activity_status"] = [self._activity_view(a, summary=True) for a in path
             if self._visible_activity(a.activity_id, conversation_id)]
-        base["user_core_memory"] = brief_core(self.user_core.read())
-        base["preference_memory_access"] = {"tool": "user_preferences_get", "instruction": "详细用户偏好可按query检索，按next_offset分页，推测状态需要保留。"}
-        if self.user_core.read()["Stable Preferences"].strip():
-            base["user_core_source_refs"] = ["memory/user_core_memory.md#Stable Preferences"]
-        base["shared_user_work"] = self._shared_work(conversation_id)
-        current_branch = base["conversation_timeline_current_path"][-1]["node_id"]
-        episodes = [n for n in self.conversations.recent_episodes(len(self.conversations.episodes()))
-                    if n.metadata.get("conversation_id") == conversation_id and n.parent_id == current_branch]
-        # Follow the selected branch root -> leaf, never a flat list of old episodes.
-        branch = self.conversations.tree.path(episodes[0].node_id) if episodes else []
-        conversation_path = self._tree_path(branch, "conversation", summaries=False)
-        if branch:
-            conversation_path[-1] = self._tree_node(branch[-1], "conversation", self.config.leaf_summary_chars)
-        recent_user = [r for r in self.raw.user.records() + self.raw.agent.records()
-                       if r.kind == "dialogue" and r.conversation_id == conversation_id]
-        recent_user.sort(key=lambda r: (r.recorded_at, 0 if r.role == "user" else 1, r.record_id))
-        working = {
-            "conversation_memory_path": conversation_path,
-            "recent_raw_user_agent_conversation": _raw_dicts_with_budget(recent_user[-6:], self.config.recent_user_raw_chars),
-            "retrieved_memory": retrieval_to_dict(self.retriever.retrieve(query, raw_fallback=True, conversation_id=conversation_id)) if query else retrieval_to_dict(RetrievalResult("", ())),
-        }
+        if owner == settings(self.root.parent)["conversation_id"]:
+            base["user_core_memory"] = brief_core(self.user_core.read())
+            if "Stable Preferences" in base["user_core_memory"]:
+                base["user_core_source_refs"] = ["memory/core/user.md#Stable Preferences"]
+        life = []
+        for r in self.raw.agent.records():
+            if r.kind not in ("execution_result", "activity_blocked") or r.activity_id not in self.activities.tree.nodes:
+                continue
+            if self._visible_activity(r.activity_id, owner):
+                node = self.activities.get(r.activity_id)
+                life.append({"text": excerpt(node.name+" · "+readable_result(r.text), 180),
+                             "at": r.recorded_at.isoformat(), "source_ref": "raw:agent:"+r.record_id})
+        base["recent_activities"] = life[-3:]
+        view, older = history(self.root.parent, self.raw, owner)
+        found = recall(query, view["exchanges"], older, entries, life, now or datetime.now().astimezone())
+        included = set()
+        for section in ("recent_activities", "recent_interests", "stable_preferences"):
+            for item in base.get(section, []):
+                included.update(item.get("source_refs", [item.get("source_ref")]))
+        found = [hit for hit in found if not set(hit["source_refs"]) <= included]
+        working = {"continuous_dialogue": view, "retrieved_memory": {"matches": found}}
         return self._bundle("user", base, working)
 
     def _base(self, state, now):
@@ -238,12 +250,39 @@ class ContextBuilder:
         visit(base); visit(working)
         return ContextBundle(kind, base, working, _unique_refs(refs))
 
-    def _committed_dialogue_updates(self):
+    def _long_term(self, base, owner):
+        from .memory_review import TOPICS, index, memory_path
+        from .storage import read_json
+        entries = read_json(memory_path(self.root.parent, owner or "default"), {}).get("entries", {})
+        from .continuity import estimate
+        now = datetime.fromisoformat(base["current_time"]) if base.get("current_time") else datetime.now().astimezone()
+        groups = index({k:v for k,v in entries.items() if k != "recent"})
+        stable = groups.pop(TOPICS["stable"], [])
+        if stable:
+            base["stable_preferences"] = stable
+        recent = entries.get("recent", {})
+        active = []
+        for _, item in sorted(recent.items(), key=lambda x: x[1].get("observed", x[1].get("updated", "")), reverse=True):
+            stamp = item.get("observed") or item.get("updated")
+            if not stamp or now.astimezone() - datetime.fromisoformat(stamp).astimezone() > timedelta(days=90):
+                continue
+            row = dict(text=item.get("brief") or item["text"], observed=stamp[:10], source_refs=item["refs"][:1])
+            if estimate(active+[row]) <= 500:
+                active.append(row)
+            if len(active) >= 8:
+                break
+        if active:
+            base["recent_interests"] = active
+        if groups:
+            base["long_term"] = {name: rows[:3] for name, rows in groups.items()}
+        return entries
+
+    def _committed_dialogue_updates(self, owner):
         users = {r.record_id: r for r in self.raw.user.records()}
         updates = []
         for reply in self.raw.agent.records():
             user = users.get(reply.metadata.get("reply_to_user_record_id"))
-            if user is not None and user.conversation_id == reply.conversation_id:
+            if user is not None and user.conversation_id == reply.conversation_id and owner in (None, user.conversation_id):
                 updates.append({"conversation_id": user.conversation_id, "user_text": user.text[:1500],
                     "reply": reply.text[:500], "truncated": len(user.text)>1500 or len(reply.text)>500,
                     "source_refs": [f"raw:user:{user.record_id}", f"raw:agent:{reply.record_id}"]})
@@ -340,7 +379,7 @@ def excerpt(text: str, budget: int) -> str:
 
 
 def brief_core(values, preserve_identity=False):
-    return {k: (v if preserve_identity and k == "Identity" else excerpt(v, 1200 if k == "Stable Preferences" else 240))
+    return {k: (v if (preserve_identity or k == "Stable Preferences") else excerpt(v, 240))
             for k, v in values.items() if isinstance(v, str) and v.strip()}
 
 

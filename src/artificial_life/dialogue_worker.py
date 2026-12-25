@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 
 from .host import Interrupted
 from .models import iso
@@ -63,14 +64,34 @@ class DialogueWorker:
                 if not pending or self.stop_event.is_set() or not self.state.get("enabled", True):
                     return
                 turn = pending[0]
+                _, persisted = self.service._read_turn(turn["turn_id"])
+                if "reply_after" in persisted and self.agent.clock.now() < datetime.fromisoformat(persisted["reply_after"]):
+                    return
                 self.cancel.clear()
-                user = self.agent.raw.user.query(record_id=turn["user_record_id"])[0]
-                request = {"kind": "reply", "message": user.text,
-                           "context": self.service.context_get("user", turn["conversation_id"])}
+                ids = persisted.get("web_messages", [turn["user_record_id"]])
+                records = {r.record_id: r for r in self.agent.raw.user.query(start_record=ids[0], end_record=ids[-1])}
+                message = "\n".join(records[rid].text for rid in ids)
+                request = {"kind": "reply", "message": message, "conversation_id": turn["conversation_id"], "source_id": ids[-1],
+                           "context": self.service.context_get("user", turn["conversation_id"], query=message)}
+                from .codex_tasks import task_instructions
+                if not persisted.get("dispatch_receipt") and (commands := task_instructions(records[rid].text for rid in ids)):
+                    request["task_instructions"] = commands
+                if getattr(self.host, "models", None) is not None and "C" not in self.host.models:
+                    request["preference_source"] = f"raw:user:{ids[-1]}"
+                if receipt := persisted.get("dispatch_receipt"):
+                    request["task_dispatch"] = {
+                        "receipt": receipt,
+                        "instruction": "用人设语气简短回复，适合朗读。外置入口已处理分发，不要再次执行。"
+                        "queued/opening 表示已接单等待或正在开会话，running 表示 Codex 已开工，"
+                        "completed 仅表示 Codex 回合结束，成果见工作会话。"
+                        "failed/interrupted 表示处理失败或中断，uncertain/unconfirmed 表示结果未确认，"
+                        "needs_task 时请用户补充具体事项。只依据此回执说明状态。",
+                    }
                 self.save(phase="replying", active_turn=turn["turn_id"], last_error=None)
-            from .adaptive_execution import run_adaptive
-            result = run_adaptive(self.host, self.service, request, self.cancel,
-                                  conversation_id=turn["conversation_id"])
+            from .continuity import snapshot
+            if not getattr(self.host, "native_execution", False):
+                snapshot(self.agent.root, request, turn["turn_id"])
+            result = self.host.run(request, self.cancel)
             with self.agent.lock:
                 if self.cancel.is_set():
                     raise Interrupted("Dialogue cancelled before commit")
@@ -82,6 +103,20 @@ class DialogueWorker:
                 if not reply:
                     raise ValueError("Empty host reply")
                 self.service.dialogue_commit(turn["turn_id"], reply)
+                if "preference_source" in request and (preferences := result.get("memory_preferences")):
+                    from .user_preferences import review_preferences
+                    # Proposals are hypotheses; the existing writer preserves provenance and deduplicates them.
+                    try:
+                        if not isinstance(preferences, list) or len(preferences) > 3:
+                            raise ValueError("Expected at most three preference hypotheses")
+                        entries = [{"text": value, "sources": [f"raw:user:{rid}" for rid in ids], "status": "inferred"}
+                                   for value in preferences]
+                        preview = review_preferences(self.agent, entries)
+                        if preview["additions"]:
+                            review_preferences(self.agent, entries, preview["review"])
+                    except (OSError, ValueError) as exc:
+                        self.agent._append_dialogue_fact("dialogue.memory_update_failed", self.agent.clock.now(),
+                            {"conversation_id": turn["conversation_id"], "turn_id": turn["turn_id"], "error": type(exc).__name__})
                 # Any old-host steps are suggestions only, never executable plans.
                 self.save(phase="waiting", active_turn=None, last_error=None, last_commit_at=iso(self.agent.clock.now()))
             try:

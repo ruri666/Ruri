@@ -16,6 +16,8 @@ def structures(service):
                      source_refs=n.metadata.get("summary_source_refs", []),
                      raw_pointer=n.raw_pointer.to_dict() if n.raw_pointer else None) for n in tree.nodes.values()]
     activities = [dict(node_id=a.activity_id, parent_id=a.parent_activity, title=a.name, status=a.status,
+                       summary=a.final_summary or a.live_summary or a.summary,
+                       motivation=a.metadata.get("motivation"), sources=a.metadata.get("source_refs", []),
                        goal=a.goal, activity_profile=a.metadata.get("activity_profile"), actual_start=iso(a.actual_start_time), actual_end=iso(a.actual_end_time),
                        segments=[s.to_dict() for s in a.execution_segments]) for a in agent.activities.all()]
     activity_status = {a["node_id"]: a["status"] for a in activities}

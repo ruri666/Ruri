@@ -79,7 +79,7 @@ def main(argv=None):
         raise SystemExit(73)
     with lease:
         persona_mgr = PersonaManager(args.root)
-        persona_mgr.ensure_layout()
+        persona_mgr.ensure_layout(create_default=not args.persona_id)
         if args.persona_id and args.persona:
             try:
                 persona_mgr.create_persona(args.persona_id, args.persona_id, args.persona)

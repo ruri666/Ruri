@@ -1,24 +1,35 @@
 # Persistent Life Agent V1 Plan
 
-Status: implementation plan for the V1 Goal  
-Date: 2026-08-18  
+> 2026-10-12: superseded for integration by plugin 0.2.0. Harness generation/execution now
+> stays in the host; MCP and Web UI share PluginService. This document retains the V1 design
+> baseline. Current implemented boundaries and remaining guarantees are in README.md and
+> docs/plugin_integration.md; empty roots do not autonomously invent tasks.
+
+Status: implemented design baseline; remaining work is hardening and deployment
+Date: 2026-09-10
 Persona: 轻小说作家
 
 ## Scope
 
-V1 closes this loop without a vector database or external model dependency:
+V1 closes this loop without a vector database or provider-specific core logic:
 
 ```text
-Clock -> Heartbeat -> deterministic planning/activity execution
+Clock -> Heartbeat -> deterministic gate -> structured Planning Proposal
+      -> validated Activity / Execution Segment execution
       -> append-only Raw Dialogue/Timeline
       -> file-backed Activity/Temporal/Conversation summaries
       -> Self/User Context
       -> coarse-to-fine textual retrieval -> next planning/input
 ```
 
-The implementation extends the existing Phase 1 runtime. Existing Goal,
-Schedule, State, Timer, Timeline, and TestClock contracts remain valid. New
-memory and context services are optional adapters around that kernel.
+The Persistent facade owns the canonical Activity tree. `LifeRuntime` remains a
+compatible deterministic kernel for Goal/Timer/Timeline and direct Phase 1
+callers, while Persistent Heartbeat invokes it with `drive_schedule=False`.
+Schedule entries are planning context and are never direct execution commands.
+The current production provider is DeepSeek with the fixed model
+`deepseek-v4-flash`; Mock remains test/demo infrastructure and Ollama remains an
+optional edge adapter. Memory Cleanup and sleep/wake decisions are not part of
+this version.
 
 ## Module boundaries
 
@@ -36,20 +47,25 @@ src/artificial_life/
   core_memory.py        # core_memory.md and user_core_memory.md
   retrieval.py          # router, tree navigation, raw fallback
   context.py            # Self Context and User Context builders
-  llm.py                # provider protocol and deterministic MockLLMProvider
-  persistent_agent.py   # V1 facade: lifecycle + memory + context
+  llm.py                # provider protocol, DeepSeek, Ollama edge adapter, and Mock fixture
+  dialogue_service.py   # unified dialogue transaction and SSE stream events
+  runner.py             # persisted-timer Heartbeat Runner
+  planning.py           # candidate set, typed proposal validation/application
+  persistent_agent.py   # facade: lifecycle + memory + context
   random_events.py      # seeded optional random-event hook, disabled by default
 ```
 
 Rules:
 
-- `runtime.py` owns deterministic time, state, timers, and the original Raw Timeline.
+- `runtime.py` owns deterministic time, timers, goals and the original Raw Timeline. Its schedule driver is disabled when called by Persistent Agent.
+- `activity_life.py` owns the canonical Activity semantic node and Execution Segment lifecycle for Persistent Agent; the compact runtime Activity map is only a compatibility projection.
 - `memory.py` owns the complete raw dialogue streams; raw records are never edited.
 - `text_tree.py` owns serialization only. Each memory type has exactly one Markdown file.
 - Summary services can create derived nodes but cannot create historical facts.
 - `persistent_agent.py` composes services; it does not become a second source of truth.
 - No module imports a vector database, embedding index, or provider SDK; the
-  optional local `webui.py` adapter uses only the standard library.
+  provider adapters and optional local `webui.py` adapter use only the standard
+  library.
 
 ## Filesystem contract
 
@@ -145,6 +161,12 @@ unfinished activities + scheduled activities
 + active parent next steps + optional LLM proposals
 ```
 
+`PlanningProposal` is the only provider output accepted by the application. It
+is schema-versioned, matched against the candidate set, checked for lifecycle
+status/time-window/parent validity, and only then applied through
+`PersistentLifeAgent`. A malformed proposal, unknown Activity, or future/expired
+Schedule entry cannot mutate Activity or Timeline facts.
+
 ## Summary lifecycle
 
 - Child completion finalizes the child and updates only its direct parent's Live Summary.
@@ -152,10 +174,15 @@ unfinished activities + scheduled activities
 - Parent completion finalizes from direct child summaries, then updates only its direct parent.
 - Temporal Day/Week/Month/Year nodes use the same Live/Final distinction at their own time scale.
 - Conversation episodes close after a configurable idle timeout and point to raw user/agent ranges.
-- The default V1 summarizer is deterministic; `MockLLMProvider` can supply typed summaries in tests.
+- DeepSeek `deepseek-v4-flash` is used for production dialogue, Planning and
+  summary calls. Provider failure falls back to a bounded deterministic summary
+  so a committed Activity/Timeline fact is not lost; Mock is only for tests and
+  offline demos.
 - Heartbeat raw synchronization records day evidence without a provider call;
   activity finalization, conversation closure, and explicit planning are the
-  provider boundaries.
+  provider boundaries. Interactive dialogue is routed through
+  `DialogueService`; its synchronous API returns one `DialogueResponse`, while
+  its stream API emits version-1 `start`, `delta`, and `done` events over SSE.
 
 ## Retrieval
 
@@ -193,19 +220,26 @@ heartbeat(now)
   -> inspect active Activity expected_end_time
   -> close/interrupt Execution Segment when needed
   -> create planned/unfinished candidate set
-  -> optionally ask provider for a typed plan proposal
-  -> validate and start/resume one Activity
+  -> optionally ask DeepSeek for a typed Planning Proposal
+  -> validate and start/resume one canonical Activity
   -> append execution/transition Raw records
   -> update Activity + Temporal Live Summaries
   -> close idle Conversation Episodes
   -> persist trees atomically
   -> build Self/User Context on demand
+
+dialogue(message)
+  -> DialogueService ingests Raw Dialogue
+  -> checkpoint and interrupt current Activity when present
+  -> build User Context -> provider response/stream
+  -> persist response and dialogue Timeline facts
+  -> resume Activity from checkpoint
 ```
 
 Random-event hooks run at a deterministic heartbeat boundary with an explicit
 seed and probability. They are disabled by default, cannot mutate history
 directly, and when enabled create a standalone Activity after interrupting the
-current one.
+current one. Heartbeat does not infer sleep/wake state.
 
 ## Test plan
 

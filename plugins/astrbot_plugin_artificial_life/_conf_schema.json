@@ -1,0 +1,8 @@
+{
+  "enabled": {"description": "启用人工生命对话通道", "type": "bool", "default": false},
+  "voice_replies": {"description": "发送人工生命 Genie-TTS 语音回复", "type": "bool", "default": true},
+  "service_url": {"description": "人工生命服务地址；Docker 需使用容器可达的地址", "type": "string", "default": "http://127.0.0.1:8771"},
+  "persona_id": {"description": "固定的人设 ID，必须与目标服务一致", "type": "string", "default": "lindeng"},
+  "allowed_sessions": {"description": "允许接入的 AstrBot unified_msg_origin；空列表不接收任何消息", "type": "list", "default": []},
+  "conversation_id": {"description": "留空则每个 QQ／微信会话独立；填 default 可显式绑定网页对话", "type": "string", "default": ""}
+}

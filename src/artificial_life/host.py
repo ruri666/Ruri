@@ -71,7 +71,7 @@ def result_schema(request):
         schema["properties"]["discoveries"] = {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "properties": {"name": {"type": "string"}, "goal": {"type": "string"},
-                "steps": {"type": "array", "items": {"type": "string"}},
+                "steps": {"type": "array", "minItems": 1, "items": {"type": "string"}},
                 "plugin_actions": {"type": "array", "items": result_schema({"plugin_capabilities": True})["properties"]["plugin_actions"]["items"]},
                 "activity_profile": copy.deepcopy(PROFILE_SCHEMA)},
             "required": ["name", "goal", "steps", "plugin_actions", "activity_profile"]}}

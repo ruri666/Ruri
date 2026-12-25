@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from phone_chat import parse_android_chat, capture_android_chat
+from phone_chat import parse_android_chat, capture_android_chat, android_chat_type
 from chat_settings import read_settings, update_settings
 from evidence import load_evidence
 
@@ -91,12 +91,46 @@ class PhoneChatTests(unittest.TestCase):
                 read_settings(path)
 
 class AutomaticScreenTests(unittest.TestCase):
+    def test_live_qq_layout_uses_only_the_title_in_row_description(self):
+        xml = '''<hierarchy><node package="com.tencent.mobileqq" class="androidx.recyclerview.widget.RecyclerView"
+            resource-id="com.tencent.mobileqq:id/oc3"><node package="com.tencent.mobileqq">
+            <node package="com.tencent.mobileqq" resource-id="com.tencent.mobileqq:id/aua"
+            content-desc="Music production group, , private preview, 3 unread"/>
+            </node></node></hierarchy>'''
+        result = parse_android_chat(xml, 'qq', chat_policy={'enabled': False})
+        self.assertEqual(result['status'], 'sampled')
+        self.assertEqual([item['name'] for item in result['items']], ['Music production group'])
+
     def test_unknown_list_cannot_turn_own_preview_into_a_topic(self):
         ambiguous = TOPICS.replace('content-desc="会话列表"', '')
         result = parse_android_chat(ambiguous, 'qq')
         self.assertEqual(result['status'], 'unsupported_layout')
         self.assertEqual(result['items'], [])
 
+    def test_body_capture_requires_time_inside_user_window(self):
+        policy = {'enabled': True, 'cutoff': '2026-11-25T10:00:00+00:00', 'as_of': '2026-11-25T11:00:00+00:00'}
+        dated = XML.replace(
+            'text="Discussing rhythm games" bounds="[120,210][700,300]"/>',
+            'text="Discussing rhythm games" bounds="[120,210][700,300]"/>'
+            '<node package="com.tencent.mm" class="android.widget.TextView" '
+            'resource-id="message_timestamp" text="2026-11-25T10:30:00+00:00"/>',
+        )
+        items = parse_android_chat(dated, 'wechat', screen='messages', chat_policy=policy)['items']
+        self.assertEqual([item['excerpt'] for item in items], ['Discussing rhythm games'])
+        self.assertEqual(items[0]['message_at'], '2026-11-25T10:30:00+00:00')
+        self.assertEqual(parse_android_chat(dated, 'wechat', screen='messages', chat_policy={**policy, 'enabled': False})['items'], [])
+        old = dated.replace('10:30:00', '09:30:00')
+        self.assertEqual(parse_android_chat(old, 'wechat', screen='messages', chat_policy=policy)['items'], [])
+
 
 if __name__ == '__main__':
     unittest.main()
+
+def test_private_chat_requires_matching_header_and_group_signals_take_priority():
+    import xml.etree.ElementTree as ET
+    pane = ET.fromstring('<hierarchy><node resource-id="title" text="Friend"/>'
+                         '<node resource-id="toolbar" content-desc="个人资料"/></hierarchy>')
+    assert android_chat_type(pane, 'Friend') == 'private'
+    assert android_chat_type(pane, 'Other') == 'unknown'
+    ET.SubElement(pane, 'node', {'resource-id': 'header', 'text': '(28)'})
+    assert android_chat_type(pane, 'Friend') == 'group'

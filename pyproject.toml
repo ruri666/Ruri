@@ -7,16 +7,19 @@ name = "artificial-life-agent"
 version = "0.4.0"
 description = "Persistent Life Agent V1 with deterministic lifecycle and file-backed memory"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["jsonschema>=4,<5", "comtypes>=1.4,<2; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.20,<2"]
+im = ["qrcode>=8,<9"]
+voice = ["cryptography>=44"]
 test = ["pytest>=8,<10"]
 
 [project.scripts]
 artificial-life-mcp = "artificial_life.mcp_server:main"
 artificial-life-web = "artificial_life.webui:main"
 artificial-life-daemon = "artificial_life.daemon:main"
+artificial-life-im = "artificial_life.im_gateway:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

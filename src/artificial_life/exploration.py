@@ -82,14 +82,14 @@ def assess_intent(raw, conversation_id, value):
     refs = list(dict.fromkeys(r for r in refs if isinstance(r, str))) if isinstance(refs, list) else []
     available = {ref for item in exchanges(raw, conversation_id) for ref in item["source_refs"]}
     from .core_memory import CoreMemoryStore, DEFAULT_USER_CORE
-    core = CoreMemoryStore(raw.root / "user_core_memory.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
+    core = CoreMemoryStore(raw.root / "core/user.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
     preferences = core.read()["Stable Preferences"]
     if preferences.strip():
-        available.add("memory/user_core_memory.md#Stable Preferences")
+        available.update({"memory/core/user.md#Stable Preferences", "memory/user_core_memory.md#Stable Preferences"})
     from .user_preferences import read_import
     for ref in refs:
-        match = re.fullmatch(r"memory/preference_imports/([0-9a-f]{64})\.json#entries/(\d+)", ref)
-        if match and f"memory/preference_imports/{match[1]}.json" in preferences:
+        match = re.fullmatch(r"memory/(?:raw/)?preference_imports/([0-9a-f]{64})\.json#entries/(\d+)", ref)
+        if match and ref.split("#")[0] in preferences:
             try:
                 entries = read_import(raw.root.parent, match[1])
             except (OSError, ValueError, KeyError):

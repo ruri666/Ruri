@@ -1,0 +1,9 @@
+- insert:
+    - id: artificial-life-mcp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: artificial-life
+        transport: stdio
+        command: artificial-life-mcp
+        args: ['--connect', 'http://127.0.0.1:8770']
+        failOnStartupError: true

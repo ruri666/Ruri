@@ -1,7 +1,6 @@
 /** Execute the complete preference workflow with the host's model and computer-use runtime. */
 import { spawn } from 'node:child_process';
-import { readFile, writeFile, rename } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listChatSources, sampleChat } from './client-chat.mjs';
@@ -30,22 +29,13 @@ function invokePython(python, args, payload) {
 }
 
 /** Internal collector bridge for hosts where the model completes the synthesis phase itself. */
-export async function collectWorkflowChats(sky, directory, { retryUnavailable = false } = {}) {
+export async function collectWorkflowChats(sky, directory) {
   const run = JSON.parse(await readFile(join(directory, 'run.json'), 'utf8'));
   if (run.schema !== 'preference-run/v1') throw new Error('Invalid workflow manifest');
   const results = [];
   for (const app of ['qq', 'wechat']) {
     if (!Object.hasOwn(run.sources, app)) continue;
     const output = join(directory, 'evidence', `${app}.json`);
-    try {
-      const previous = JSON.parse(await readFile(output, 'utf8'));
-      if (!retryUnavailable || ['sampled', 'empty'].includes(previous.status) || ['complete', 'committing'].includes(run.status)) {
-        results.push({ app, status: previous.status, reused: true });
-        continue;
-      }
-      // Preserve the failed receipt; successful evidence is never recaptured here.
-      await rename(output, join(directory, 'evidence', `${app}.failed-${randomUUID()}.json`));
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
     try {
       if (!sky) throw new Error('Host computer-use capability is unavailable');
       let sources = await listChatSources(sky);
@@ -57,8 +47,9 @@ export async function collectWorkflowChats(sky, directory, { retryUnavailable = 
           sources = await listChatSources(sky);
         }
       }
-      const report = await sampleChat(sky, { app, deepPersonalReading: run.depth === 'personal',
-        limit: 10, excerptChars: 120, maxTotalChars: 1600, restore: true, output });
+      const policy = run.chat_policies?.[app] ?? run.chat_policy;
+      const report = await sampleChat(sky, { app, restore: Boolean(sky.activate_window), deepPersonalReading: Object.values(policy.scopes ?? {private: policy}).some(scope => scope.enabled && scope.speaker !== 'other'),
+        chatPolicy: policy, excerptChars: 120, maxTotalChars: 2400, output });
       if (!report.schema) await writeFile(output, JSON.stringify({ schema: 'preference-source-error/v1', status: report.status, reason: report.status }), { flag: 'wx' });
       results.push({ app, status: report.status, count: report.observations?.length ?? 0 });
     } catch (error) {
@@ -71,7 +62,7 @@ export async function collectWorkflowChats(sky, directory, { retryUnavailable = 
 }
 
 export async function startWorkflow({ sources, depth }, { sky, python = 'python' } = {}) {
-  const begin = await invokePython(python, ['workflow', 'begin', '--sources', ...sources, ...(depth === undefined ? [] : ['--depth', depth])]);
+  const begin = await invokePython(python, ['workflow', 'begin', ...(sources === undefined ? [] : ['--sources', ...sources]), ...(depth === undefined ? [] : ['--depth', depth])]);
   await collectWorkflowChats(sky, begin.run);
   return prepareWorkflow(begin.run, { python });
 }

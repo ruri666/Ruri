@@ -35,7 +35,7 @@ def claim(host, worker, channel="autonomous"):
         result = host.claim(worker, channel)
         if result["status"] != "empty":
             return result
-        host.changed.wait(.01)
+        time.sleep(.01)
     pytest.fail("Native host did not publish its request")
 
 
@@ -155,6 +155,77 @@ def test_native_lifecycle_full_plan_and_work_using_shared_tools(tmp_path):
     assert any(e.event_type == "lifecycle.artifact_committed" for e in events)
     assert not service.state()["pending_turns"]
     assert host.status()["model_owner"] == "host"
+
+
+def test_split_models_share_committed_context_but_only_a_can_plan_and_update_memory(tmp_path):
+    service, _, _ = fixture(tmp_path)
+    service.call("exploration_mode", {"mode": "user_service", "conversation_id": "default"})
+    models = {"A": {"model": "fixture-a", "reasoning_effort": "low"}}
+    host = NativeHost(tmp_path, models=models)
+    life = Lifecycle(service, host, interval=30, mode="continuous")
+
+    def handle(kind, role, result, *, examine=None):
+        channel = "dialogue" if kind == "reply" else "autonomous"
+        worker = f"test-{channel}"
+        def tick(cancel):
+            if channel == "dialogue":
+                life.dialogue.cancel = cancel
+                life.dialogue.tick()
+            else:
+                life.cancel = cancel
+                life.tick()
+        with running(tick) as (future, _):
+            try:
+                job = claim(host, worker, channel)
+            except BaseException:
+                if future.done():
+                    future.result()
+                raise
+            assert job["request"]["kind"] == kind
+            environment = job["request"]["execution_environment"]
+            assert environment["role"] == role
+            assert environment.get("model") == models.get(role, {}).get("model")
+            if examine:
+                examine(job, worker)
+            host.complete(job["job_id"], worker, result)
+            future.result(timeout=3)
+
+    first = service.dialogue_begin("我一直很喜欢植物大战僵尸的塔防策略", execution_owner="service")
+    before = [b.to_dict() for b in service.agent.runtime.schedule.all()]
+    handle("reply", "A", {"reply": "我也想研究一下向日葵的布阵。",
+                          "memory_preferences": ["喜欢植物大战僵尸的塔防策略"]})
+    assert [b.to_dict() for b in service.agent.runtime.schedule.all()] == before
+    preferences = service.agent.user_core.read()["Stable Preferences"]
+    assert "- 喜欢植物大战僵尸的塔防策略" in preferences
+    source = "raw:user:" + first["user"]["record_id"]
+
+    def inspect_plan(job, _):
+        owner = job["request"]["context"]["base"]["user_service"]
+        assert source in owner["source_refs"]
+        assert "喜欢植物大战僵尸" in str(owner["user_core_memory"])
+    handle("plan", "A", {"name": "体验塔防策略", "goal": "实际验证资源布局",
+         "steps": ["准备测试局", "执行并观察资源布局"],
+         "activity_profile": {"mode": "leisure", "effort": 0.2},
+         "service_intent": {"need": "探索塔防策略", "expected_help": "记录可分享的体验", "source_refs": [source]}},
+         examine=inspect_plan)
+    assert host.claim("unrelated")["status"] == "empty"
+    assert any(b.activity_type == "准备测试局" for b in service.agent.runtime.schedule.all())
+
+    def reject_worker_route(job, worker):
+        assert job["request"]["activity"]["name"] == "准备测试局"
+        with pytest.raises(ValueError, match="routing"):
+            host.complete(job["job_id"], worker, {"body": "结果", "routing": {"action": "continue"}})
+
+    handle("work", "Codex", {"body": "测试局记录：开局积累资源比先布防更难。"}, examine=reject_worker_route)
+    def inspect_route(job, _):
+        assert job["request"]["memory_source"]["ref"].startswith("timeline:")
+        assert "开局积累资源" in job["request"]["memory_source"]["excerpt"]
+        assert any(candidate["name"] == "执行并观察资源布局" for candidate in job["request"]["route_candidates"])
+    handle("route", "A", {"routing": {"action": "continue", "reason": "继续观察"},
+                          "memory_note": "测试局提示开局资源安排值得继续观察。"}, examine=inspect_route)
+    assert "测试局提示开局资源安排" in service.agent.core.read()["Important Experiences"]
+    steps = [e.payload for e in service.agent.runtime.timeline.events() if e.event_type == "lifecycle.step_completed"]
+    assert [(s["kind"], s["model_role"]) for s in steps] == [("plan", "A"), ("work", "Codex"), ("route", "A")]
 
 
 def test_native_tools_require_an_attached_native_executor(tmp_path):

@@ -70,7 +70,7 @@ def run(root: Path) -> None:
     if interrupted.random_activity_id:
         clock.set(dt(11))
         agent.complete_activity(interrupted.random_activity_id, dt(11))
-    plan = agent.replan(at=dt(11))
+    plan = agent.replan(at=dt(11), apply=False)
     print(f"replan candidates -> {plan['candidates']}")
     agent.resume_activity("outline", dt(11, 15))
     agent.record_agent("休息后恢复大纲设计。", kind="thought", activity_id="outline", at=dt(11, 15))

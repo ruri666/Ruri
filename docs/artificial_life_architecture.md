@@ -1,9 +1,445 @@
 # Artificial Life Agent Architecture
 
-> Status: V1 Persistent Life Agent implemented with deterministic/mock provider  
-> Updated: 2026-08-18  
+The [native runner](model-routing.md) routes dialogue and decisions to A, scheduled work to the Codex task executor and source-backed consolidation to C. Each channel owns its execution state. C reads committed evidence outside the scheduler and submits changes through the memory writer. Persona remains user-defined. See [storage and migration](companion-memory-plan.md).
+
+## Persistent dialogue and local recall — 2026-12-17
+
+Web, bound QQ and WeChat private messages use the same default logical conversation in each persona. Transport delivery IDs remain separate. Original records are append-only. Only committed user/reply pairs enter continuity. Each request rebuilds identity, user preferences, recent state and local recall from committed files. Neither tool traces nor previous state snapshots are appended to dialogue. Task dispatch runs outside the history manager.
+
+The persona's config/dialogue-budget.json defaults to 8192 estimated history tokens. C checks every minute and replaces the previous summary plus an older prefix at 80%, retaining whole recent exchanges targeting 25% and a summary targeting 12.5%. The latest exchange can exceed the soft limit. While compression lags, older omitted records remain searchable. An atomic per-owner continuity file stores the boundary and source range. Current input is separate. The local context inspector stores the latest assembled application prompt in runtime/latest-dialogue.json, including private personal data. Provider token usage is displayed separately when reported.
+
+C consolidates explicit stable interests and recent details independently of compression. Desktop Chromium visits enter recent memory with their visit timestamp. The active view selects up to eight items from the last 90 days under a 500-token estimate. Older items remain searchable. No automatic migration rewrites prior user-edited core files.
+
+## Standalone QQ / WeChat dialogue transports — 2026-11-11
+
+The project's local IM gateway serves account setup on port 8772. QQ uses a
+dedicated NapCat instance and OneBot HTTP. WeChat uses iLink QR login and polls
+updates from the account that completed login. The gateway calls the same
+dialogue API as the earlier AstrBot integration and stores platform credentials,
+cursor state, and the delivery queue outside the persona's canonical memory.
+The panel starts the configured gateway and supplies its current persona at
+ingress. Each inbox row retains its original persona and platform session.
+Only the incoming session gets text and voice. The panel reads canonical
+history directly, with a record ID cursor for earlier pages.
+Design references: [OpenClaw routing](https://github.com/openclaw/openclaw/blob/main/src/routing/resolve-route.ts)
+and [Anthropic context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents).
+See [IM setup](im_setup.md) for the local deployment.
+
+## Earlier AstrBot transport — 2026-11-06
+
+The AstrBot bridge is an optional text transport for existing platform adapters.
+Its durable inbox calls dialogue_receive, which deduplicates platform message IDs
+before delegating to the same service-owned dialogue_begin. dialogue_status returns
+only an exact persona/conversation-bound turn state and actually committed reply.
+Existing dialogue generation, context, memory, cancellation and autonomous scheduling
+are unchanged. The existing single-pending-turn contract is preserved by the bridge's
+queue. No IM message starts or pauses an autonomous activity.
+
+Platform sessions are explicitly allowed and independently mapped by default.
+Sharing default with the browser is an explicit configuration choice. The bridge
+does not run AstrBot's model pipeline for accepted messages. Transport receipt state
+is operational metadata, never a replacement for append-only canonical facts.
+Ambiguous ingress reservations and external delivery outcomes require reconciliation;
+they are not silently replayed as new messages or claimed successful sends.
+
+## Recovery through leisure — 2026-11-03
+
+Recovery is a concrete leisure activity chosen by the model and grounded in
+the user's interests. The host can explore videos, games or other relevant
+media with its native tools. Receipts distinguish discovery, reading and actual
+playback. The scheduler handles activity boundaries and does not schedule rest.
+On startup, legacy pending rest activities are cancelled with appended facts
+and the autonomous channel replans when enabled. Completed history is retained.
+
+## Portable management, host-owned execution — 2026-11-02
+
+The plugin supplies supplemental memory and lifecycle management. It preserves
+the host's model, system/user instructions, native tools, permissions, working
+project and execution loop. Absolute model-quality invariance is not guaranteed;
+capability preservation and bounded supplemental context are testable boundaries.
+
+`--engine native` uses NativeHost on port 8771. Lifecycle owns activity boundaries,
+committed schedules and deterministic heartbeat timing. At a due boundary it
+publishes a durable job rather than spawning another model. Host workers claim
+independent autonomous/dialogue jobs through PluginService, execute with native
+tools, then submit results. Native mode bypasses the internal tool catalogue,
+JSON-only prompt and six-round adapter loop. Plan/activity data remain structured
+tool arguments; host reasoning and ordinary answers keep their native format.
+
+Claims have one named owner; identical completion is replay-safe. Cancellation
+is channel-local and late commits are rejected. Host workers check job state
+and cooperate with cancellation of their native operations; the service cannot
+undo external actions. On service restart, orphaned jobs are cancelled instead
+of silently replayed. Runtime queue metadata does not replace Timeline facts.
+Direct native dialogue defaults to host-owned begin/commit; UI turns explicitly
+select service-owned dispatch. A turn is never automatically executed by both.
+The dialogue worker records its active native turn before handing it off. If
+that attempt fails, is interrupted, or is recovered after a restart without a
+committed reply, the worker closes the turn. A pending turn that has never
+started remains eligible for dispatch.
+
+Any tool-capable host can use memory and management. Unattended execution also
+needs host-supported wakeup/worker integration; MCP alone does not start closed
+applications. CLI/API/DSH remain optional standalone adapters with their own
+limits. Source changes do not migrate installed clients or running instances.
+
+## Concise tree-ordered context — 2026-11-02
+
+Both channels start with a small source-backed projection, not accumulated
+history. Identity appears once. State contains current conditions, not completed
+ID lists. Autonomous working context follows the activity tree from ancestors
+to the current leaf, with short ancestor excerpts, a more detailed leaf and a
+small sibling plan index. The current temporal path follows year/month/week/day.
+Plan and schedule projections retain parent links and order ancestors before
+children; saved model results and metadata do not enter the next prompt.
+
+Dialogue has its own conversation branch and a small recent exchange window,
+not the autonomous scratchpad. Shared temporal/conversation ancestors expose
+structure only when their prose could mix conversations. A conversation episode
+excerpt is scoped to the current owner and current time branch. Committed work
+bridges contain brief progress and source pointers, not whole old documents.
+
+Excerpts are explicitly bounded and marked when incomplete; they are not new
+semantic summaries. Source memory and append-only facts remain unchanged.
+Neither receiving a user message nor starting a reply automatically searches
+history. Both channels may request memory.search in the existing adaptive loop,
+then inspect the real returned result. Node IDs/source references support exact
+drilldown; raw references obey the same conversation visibility rules as search.
+Details requested in the current tool loop and explicit execution dependencies
+remain available. Historical tool bodies are not automatic initial observations.
+
+All Host adapters consume the shared model-facing projection. Codex uses its
+native output schema instead of repeating that schema in the prompt; API/DSH
+retain the schema in their textual contract. This changes context assembly,
+not activity selection, scheduling, channel cancellation or historical storage.
+
+## Pending dialogue presentation — 2026-11-02
+
+Asynchronous SSE acceptance is transport state, never an assistant utterance.
+The browser renders a separate accessible status region from the current
+conversation's pending turns and worker status. Assistant bubbles are created
+only for actual text deltas or committed responses. Reload reconstructs pending
+state; commit clears it and preserves any next-message draft. Internal harness
+names and turn IDs are not displayed as chat replies. Canonical dialogue,
+independent execution and model generation remain unchanged.
+
+## Schedule recovery — 2026-11-02
+
+Selecting or extending an overdue child expands its complete ancestor chain
+before validating and persisting the schedule. Parent windows never shrink.
+Revision facts are appended after successful schedule persistence. This fixes
+the saved repeated `child schedule must fit its parent window` failure after
+model routing; it changes timing integrity, not model-selected topics.
+
+## Continuous engagement requirement — 2026-10-28
+
+The user's explicit requirement that the agent always have something to do
+supersedes global quiet waits and empty-result idle backoff below. Planning
+chooses `act` or `rest`; concrete names, goals and topics remain model-owned.
+Legacy global waits are released on load without resuming explicitly paused
+channels. Invalid wait proposals are preserved and receive one structural repair
+attempt, with honest errors if the contract remains invalid.
+
+Rest is a real activity with a persisted start, end and bounded duration. It
+remains active while time passes, performs no repeated model calls or fake
+artifact writes, and closes after elapsed time before requesting the next choice.
+Restart preserves its clock. Three unchanged-input empty results now reopen
+planning instead of freezing the entire autonomous channel. Other blocked or
+future activities remain facts/plans while the model chooses what to do next.
+Dialogue retains separate execution and cancellation. Fixed checks and pending
+human quality review are specified in `always_engaged_acceptance.md`.
+
+## Quiet waiting and unchanged-input polling — 2026-10-28
+
+Planning now shares the adaptive tool loop, allowing actual memory/tool lookup
+before choosing an activity. The model can instead commit a finite quiet wait
+(300..86400 seconds) without creating activity, goal or artifact records. Durable
+wait state survives restart. Scheduler heartbeats release it at the chosen time
+or on changes to committed owner dialogue/core/capability inputs; dialogue itself
+does not wake, control or schedule autonomous work. Paused channels remain paused.
+
+Every execution receives factual feedback on the last ten results: body presence,
+file counts and successful tool receipt events. Three successive empty results
+under identical committed input apply deterministic bounded polling backoff;
+this controls call timing, not topic, rest choice or content quality. Text is not
+classified by keywords or graded. The service prompt distinguishes low-pressure
+conversation from silent autonomous exploration and scopes topic feedback locally.
+Metadata-only results remain append-only history but are excluded from delivered
+work and the dialogue shared-work bridge. Fixed checks and human review remain
+separate under `quiet_wait_acceptance.md`.
+
+## User-service exploration motive — 2026-10-28
+
+`config/exploration.json` selects `persona` (default) or `user_service`, independently
+of execution cadence and persona identity. `exploration_mode` and `exploration_get`
+are shared service tools for UI/HTTP/MCP. Changing the motive does not start,
+resume, cancel, or schedule work. Decisions in flight keep their captured motive;
+later model boundaries see the new setting.
+
+Service exploration supplies bounded source-labelled committed exchanges from a
+configured owner conversation, user core memory and previous service results.
+The model infers relevant work, interests and possible ways to reduce effort;
+code neither chooses topics nor turns messages into immediate tasks. Older work
+is a clue, not a claim of current need or authorization. Further recall uses the
+existing memory tool. Intent records separate model hypotheses and expected help
+from verified source IDs. They never certify usefulness or time saved.
+
+Plans retain their owner and provenance in activity metadata, schedule and facts.
+Final artifacts carry this origin into a bounded source-backed dialogue bridge,
+so conversation can use actual shared work without the activity scratchpad. The
+bridge checks file hashes and excludes other conversations. Persona remains the
+identity and expression source in either mode.
+
+Work can optionally return textual deliverable files (such as self-contained HTML
+tools, scripts, notes or data). Validation precedes writing; fresh bundle folders
+prevent history overwrite. Paths, byte limits, types and hashes are deterministic.
+Generated code is saved for review, never automatically executed. The UI provides
+conversation-scoped committed work and attachment downloads through shared tools;
+HTML downloads do not execute in the service origin. Actual task benefit, tool
+quality and conversational common ground remain pending user review. See
+`user_service_acceptance.md` for the predeclared checks and complete score sheet.
+
+## Adaptive execution and learned capabilities — 2026-10-28
+
+Work now uses a shared bounded model/tool loop across Host adapters. Each call can
+query source-backed memory, execute any workspace-registered capability, or test
+and register a new declarative workflow. Actual results and errors return to the
+same decision loop before any final artifact is committed. Six tool rounds plus
+one final response bound cost; every request, response, receipt and failure is
+persisted. This is transport/resource control, not an activity or interest quota.
+No additional model grades content or decides acceptance.
+
+Learned capabilities are immutable, parameterized combinations of primitive
+registered adapters, tested through those real adapters before registration.
+Definitions, test arguments, result/receipt hashes and sources live in the persona
+workspace. Reload checks that evidence. No generated shell commands, new software
+installation, recursive workflows or edits to canonical historical facts occur.
+This extends reusable executable methods; it does not grant new OS/account access
+or automatically expose plugins installed only in a surrounding harness.
+
+Dialogue uses the same loop with memory search alone, scoped to its conversation,
+and a separate expression contract grounded in the user-defined persona and actual
+state. It cannot learn workflows, invoke external activity tools, or change the
+autonomous schedule. Both channels retain independent cancellation and release the
+canonical lock while calling a model or plugin. Source-backed autonomous status
+continues to bridge the channels. Naturalness, usefulness and enjoyment remain
+pending human review under `experience_contract.md`.
+
+## Historical references, affect and proactive social activity — 2026-10-28
+
+Outcome references resolve canonical activity, Raw, temporal/conversation, Timeline
+IDs and committed artifact hashes independently of the current tool receipt list.
+Observation completion still needs a valid successful plugin receipt; ordinary
+history does not become proof of an external observation.
+
+Disposition includes monotonic recovery attraction with fatigue/negative valence
+and social attraction with either positive or negative valence. Finer load/valence
+bands reopen model-owned routing; sustained strain also reopens after three
+committed steps. Models may continue work. Entertainment tool execution is followed
+by one bounded model self-report from the actual result, so enjoyment affects mood
+without a prose-grading model. Work plugin calls retain their no-model execution.
+
+The autonomous work contract can propose a bounded proactive message. A committed
+message enters the existing user-visible default conversation and an append-only
+source event, with a ten-minute cooldown. This does not enqueue a user turn or
+touch dialogue cancellation, state or scheduling. Dialogue replies retain their
+independent execution channel. No external messaging service is involved.
+
+Planning and routing receive explicit maintenance schedule windows, separate from
+model-chosen substantive activities and from completed-work evidence. Long work
+windows extend from their original start rather than losing the elapsed interval.
+The two-hour frozen scenario checks schedule coverage and actual dispatch gaps
+separately, with raw gaps reported and a two-second system-dispatch allowance.
+See `scripts/run_affect_trial.py`; subjective interest, utility and experience
+remain pending user review even if every structural check passes.
+
+## Load, affect and model-owned routing — 2026-10-28
+
+Lifecycle commits deterministic bounded load/affect updates from completed or
+blocked steps, actual elapsed execution time, declared activity effort/mode and
+explicit enjoyment self-reports. Reports are not extracted from prose or treated
+as quality judgments. `affect.updated` events rebuild the existing state fields
+plus mood valence/work streak, with activity-ID idempotence. Instant rest prose
+does not recover fatigue; intense leisure can increase it. New state defaults to
+a digital workspace, not an inferred physical home.
+
+At eligible step boundaries, a changed fatigue band or emotion opens a route
+decision. Continuing strain can reopen that choice when a previously authorized
+activity root finishes. The model may continue, select an eligible committed
+activity, or plan new work/leisure/rest; the scheduler never selects entertainment
+by keywords or forces a topic. `schedule.route_committed` persists the selected
+execution order and its source disposition before execution. No model is invoked
+on idle heartbeats for this routing. Dialogue cannot trigger this control path.
+
+The stateless local tic-tac-toe capability executes real legal moves and a
+deterministic opponent through the existing plugin registry. It is an actual
+text game, not evidence of operating an external game application or watching
+video. Further entertainment capabilities require their own real adapters.
+The already-running three-hour trial retains its frozen previous source; these
+changes are separately verified. See `affect_routing_acceptance.md`.
+
+## Optional choices, execution modes and persona roots — 2026-10-28
+
+Work results now distinguish design, analysis, simulation and observation. A
+design may finish without a physical scene; its existence is not proof of real
+world efficacy. Completed observation declarations require registered successful
+receipts. A model can report blocked work: its progress is preserved and the leaf
+is cancelled rather than completed. A group with cancelled children cannot
+complete its goals; blocked groups close with blocked goals. Tool errors and
+missing dependency receipts enter this same non-completion path, allowing later
+model decisions rather than indefinitely retrying an impossible task.
+
+Shared context exposes the actual digital workspace and configured capabilities,
+without inferring physical surroundings from persona. Optional public knowledge
+reading and bounded numeric calculation adapters provide real inputs through
+the existing registry. They choose no topics and impose no exploration sequence.
+Types, references and hashes can be checked in code; applicability and value
+remain user judgments. Text labelled as design is not automatically semantically
+verified by this mechanism.
+
+Persona identity has one user-defined entry point: `persona.json` in an isolated
+root selected by `personas.resolve_workspace` before starting any host or channel.
+Daemon, tools-only MCP and Web UI use the same selector. Each persona owns its
+entire memory, activity tree, schedules, timeline, state and works. A different
+identity requires a different workspace ID; reopening an ID restores its data.
+Unlabelled legacy roots remain available explicitly and are never imported into
+new persona roots. New unlabelled roots have no preselected profession. Historical
+persona descriptions below describe earlier versions, not current defaults.
+
+Lifecycle `rhythm` retains the configured interval. Optional `continuous` removes
+the generated inter-step cooldown and self-wakes after successful commits. It
+preserves durable heartbeat maintenance, failure backoff, pause/cancellation,
+host settings and independent dialogue. Future explicit schedule windows remain
+respected; generated cadence windows can become eligible immediately.
+
+At existing work boundaries, a model may optionally propose a new activity plan
+alongside actual progress. There is no mandatory curiosity, topic, reading,
+summary, reward score or exploration pipeline. Valid plans enter the existing
+activity/schedule mechanism with a reference to the triggering persisted artifact.
+The same schema/prompt and deterministic validation serve all host adapters.
+This remains bounded serial execution, not arbitrary tool use or mid-call
+preemption. The mechanism creates opportunities for interest to develop; it does
+not prove emergence or subjective value. See `autonomy_modes_acceptance.md`.
+
+## Independent dialogue and model-owned activities — 2026-10-26
+
+This section supersedes the older preemption and user-priority behavior below.
+DialogueWorker and Lifecycle run independently, with separate threads, cancellation
+events and persisted status. They share one canonical writer lock only while capturing
+context or committing facts; no model call holds that lock. Dialogue never checkpoints,
+interrupts, resumes or schedules autonomous activities. Pending turns cannot block
+activity commits. Each channel has its own pause/resume control.
+
+Native job handoffs use channel-specific instructions and completion metadata.
+A dialogue job requires a nonempty reply, and an autonomous job cannot submit a
+dialogue reply. The job-bound MCP session exposes status, completion, failure and
+on-demand memory search. Channel controls and direct writes stay on the normal
+management interface outside the job-bound session.
+
+The model decides activity names, goals, steps and plugin choices at planning boundaries.
+Dialogue requests enter committed memory for the next autonomous decision, rather than
+automatically creating high-priority tasks. Execution follows the committed schedule;
+the scheduler heartbeat wakes Lifecycle when due and does not call a model while idle.
+Environment events in Host mode are observations, not automatically started activities.
+
+An explicit bounded bridge exposes activity status/final summaries to dialogue and the
+latest three committed exchanges to autonomous context, with source references and
+truncation flags. Working contexts remain separate. Mixed temporal summary prose is
+excluded from user context to avoid cross-conversation leakage. Old dialogue checkpoint
+readers remain for historical recovery only. See `independent_channels.md` and its fixed
+`independent_channels_acceptance.md` checklist.
+
+## DeepSeek Harness Host — 2026-10-26
+
+DSHHost adds a third real Host adapter through the installed `dsh --profile headless --json`.
+It uses the same prompt/result schema and activity plugin dispatcher as CodexHost/APIHost,
+and never substitutes a nested direct-model call. Each invocation owns a fresh headless session
+and local overlay; session/storage writes stay under the execution directory. Extra tools,
+subagents, automatic title generation and retry plugins are disabled for bounded execution.
+Only one successful completed model step with valid final JSON is accepted; errors and raw
+events remain persisted. Cancellation/timeout terminates the harness process tree.
+Daemon engine `dsh` defaults to D:/memory/dsh and port8770 with the same writer lease,
+Heartbeat, dialogue interruptions and supervisor. Source-level client templates target that
+service; no existing global profile installation is implicitly modified.
+See `deepseek_harness.md` and the fixed `dsh_acceptance.md` protocol.
+
+## Activity capability extension — 2026-10-25
+
+Lifecycle now loads an explicit `config/activity-plugins.json` capability registry.
+Plan/reply requests expose bounded descriptions and typed arguments, never executable commands.
+Host results may propose `plugin_actions` mapped to existing activity step numbers.
+The whole proposal is validated before creating plans or facts. Plugin work runs outside
+the canonical lock through configured read-only JSON subprocess adapters; completion and
+summaries still pass through the existing Activity/Raw/Timeline commit path.
+Earlier same-cycle plugin results can feed later plugins and ordinary writing steps.
+Requests, raw results, checksummed receipts and failures remain persisted. A matching successful
+receipt is reused after restart; mismatched or modified results are rejected. This provides
+read-only retry safety, not exactly-once execution across crashes or arbitrary tool loops.
+The feature is shared code; the real-model acceptance scope of this change is Codex only.
+See `activity_plugins.md` and the fixed `plugin_activity_acceptance.md` review checklist.
+
+## Current boundary — 2026-10-23, API standalone 0.4.0
+
+Lifecycle now has two production Host adapters: CodexHost and APIHost. APIHost calls a configurable
+Chat Completions endpoint directly and does not resolve or launch an existing agent. Both share the
+same execution prompt/schema, Lifecycle, PluginService, memory, schedules, Heartbeat and Web UI.
+The existing DeepSeek provider and APIHost reuse the same HTTP completion transport. Deterministic
+source-backed maintenance excerpts remain the summary implementation in daemon mode.
+
+The API instance defaults to D:/memory/standalone and port8769, separate from the Codex writer at
+D:/memory and port8768. Config files hold endpoint/model and an environment variable name, never a
+key. Cancellable bounded HTTP request threads let user dialogue preempt creative work; late results
+are discarded. The same supervisor and Windows login startup support either engine. See
+docs/standalone.md for operation, acceptance evidence and protocol/execution boundaries.
+
+## Current boundary — 2026-10-23, autonomous service 0.3.0
+
+The four visible concepts are memory trees (activity and temporal), activity tree, schedule tree,
+and Heartbeat. `observability.py` exports them as JSON and readable Markdown. Canonical schedule
+blocks support validated parent windows in metadata; the calendar hierarchy is a derived view.
+
+The independent daemon, not a chat or UI, owns the writer lease, Heartbeat and Lifecycle. Lifecycle
+requests bounded steps from a replaceable Host, persists actual artifacts and raw results, updates
+summaries, and schedules another wake. Codex CLI is the current Host. User input cancels in-flight
+work, receives a host reply, and then resumes activity. Explicit user tasks can enter a priority tree.
+Model calls do not hold the canonical lock. Windows login startup and a supervisor provide recovery.
+
+Empty roots in autonomous-daemon mode can now plan their own next work. Tools-only MCP mode remains
+passive and must not be confused with the independent service. The old session-only restriction was
+explicitly revoked; D:/memory is the persistent root. No client plugin registration is changed by
+this daemon. Current execution is bounded document creation, not arbitrary external side effects.
+
+The following 0.2/V1 sections are historical design context. README.md defines current operational
+behavior and verification limits (especially crash transactions, host validation and restart scope).
+
+
+## Current boundary — 2026-10-12, plugin 0.2.0
+
+The current composition is harness → MCP stdio → PluginService → PersistentLifeAgent → files.
+The optional Web UI calls the same tool registry. A stdio adapter can proxy its loopback HTTP
+API to share one writer and runner; UI HTML is a separate asset. Entry points acquire an OS
+root lease before loading state. Direct Python API callers still own writer coordination.
+
+Harness mode has no nested model calls. The host supplies replies with durable
+dialogue_begin/commit/cancel turns and performs actual work between activity_start and
+activity_complete. Empty roots wait for an explicit host task. Heartbeat maintains boundaries
+but does not execute work or wake an exited host; standalone model adapters remain optional.
+
+The ten isolation-audit mechanism defects are repaired: single active activity, actual times,
+scoped activity/conversation raw pointers, temporal/conversation rollup, month-local week
+partitions, idle-gap segmentation, stream cleanup, and planning version validation. User
+working retrieval is conversation-scoped; shared Base temporal memory is not a tenant boundary.
+
+Successful turn commits are idempotent. Multi-file crash transactions, complete Activity tree
+reconstruction, claim/source-hash validation, real result verification, and autonomous goal
+generation remain unfinished. The sections below retain the design baseline and future
+contracts: stronger guarantees described there are not all implemented. Current acceptance
+scope is in README.md and docs/plugin_integration.md.
+
+> Status: Persistent Activity/Planning/Memory loop, unified dialogue, streaming Web UI, and local Heartbeat Runner implemented
+> Updated: 2026-09-10
 > Default persona: 轻小说作家  
-> Scope: architecture baseline plus the implemented V1 lifecycle, file-backed memory, retrieval, contexts, and local Web UI adapter. Production LLM adapters, distributed execution, and high-concurrency writers remain out of scope.
+> Scope: architecture baseline plus the implemented Activity/Execution Segment model, structured Planning, persistent memory, unified dialogue service, DeepSeek/Ollama adapters, streaming local Web UI, and 30-minute Heartbeat Runner. Memory Cleanup, sleep/wake decisions, distributed execution, and high-concurrency writers remain out of scope.
 
 ## 1. Purpose and scope
 
@@ -14,8 +450,9 @@ The target loop is:
 ```text
 Time advance
   -> Heartbeat
-  -> Schedule / Goal
-  -> Activity
+  -> Schedule / Goal planning context
+  -> structured Planning Proposal
+  -> canonical Activity / Execution Segment
   -> State
   -> Raw Timeline
   -> Memory Summary
@@ -38,10 +475,11 @@ This is a logical loop, not a requirement to call an LLM on every heartbeat. Mos
 - Restrict the LLM to semantic and generative work; treat its output as a proposal.
 - Make recovery, replay, migration, and tests first-class concerns.
 
-### 1.2 Non-goals for this design phase
+### 1.2 Current exclusions
 
-- Implementing production business behavior, prompts, a production UI, or a daemon.
-- Choosing a hosted LLM vendor permanently.
+- Memory Cleanup and sleep/wake state decisions.
+- Authenticated or multi-user production deployment.
+- Choosing additional hosted LLM vendors; the current production model is fixed to DeepSeek `deepseek-v4-flash`.
 - Modeling a physically complete world or human cognition.
 - Using vector search as the canonical memory store.
 - Allowing generated prose to become a historical fact without code validation and commit.
@@ -57,8 +495,8 @@ reuse. The following Phase 1 implementation is now present under `src/` and
 |---|---|---|
 | Project policy | `agents.md` defines the persona and core invariants | Reuse as binding project policy |
 | Application source | `src/artificial_life/` contains the deterministic runtime | Extend through ports/adapters in later phases |
-| Entrypoint / runtime | Python API: `LifeRuntime`, `heartbeat`, and `run_due`; local HTTP UI in `webui.py` | Add a production daemon/deployment adapter later |
-| LLM integration | Provider-neutral port plus deterministic `MockLLMProvider`; no network adapter | Add an optional production provider adapter |
+| Entrypoint / runtime | Python API: `LifeRuntime`, `heartbeat`, and `run_due`; `HeartbeatRunner`; local HTTP UI in `webui.py` | Add a production daemon/deployment adapter later |
+| LLM integration | Provider-neutral port, fixed-model DeepSeek adapter for dialogue/planning/summary, Ollama edge adapter, and Mock fixture | Add retry/audit hardening later |
 | Persistence | Versioned JSON plan/state/timer files, checksummed dated JSONL L0 timeline, Raw Dialogue, Markdown memory trees | Keep indexes/cache derived if added later |
 | Tests | Phase 1 and V1 lifecycle/memory/context/retrieval tests under `tests/` | Add contract/property/fault suites in later phases |
 | Dependency manifest | `pyproject.toml`, standard-library runtime | Add dependencies only when a later phase requires them |
@@ -66,8 +504,11 @@ reuse. The following Phase 1 implementation is now present under `src/` and
 | Git metadata | The inspected directory is not currently a Git worktree | Tooling must not assume Git is present |
 
 Therefore, no pre-existing implementation module was reusable. Only the
-policies in `agents.md` were reused. V1 deliberately uses a Mock provider and
-seeded optional random-event hook; it does not make network LLM calls.
+policies in `agents.md` were reused. The Persistent facade uses the Activity
+tree as its canonical Activity source; the compact runtime Activity map is a
+read-only compatibility projection. Production configuration selects DeepSeek
+`deepseek-v4-flash` for dialogue, planning, and summaries. Mock is retained for
+offline tests/demo and Ollama is retained as an explicit edge adapter.
 
 ### 2.1 Phase 1 implementation map
 
@@ -75,9 +516,10 @@ seeded optional random-event hook; it does not make network LLM calls.
 |---|---|
 | Clock / deterministic test clock | `src/artificial_life/clock.py` (`Clock`, `SystemClock`, `TestClock`) |
 | Goals and plan validation | `src/artificial_life/models.py`, `plans.py` |
-| Schedule versus fact separation | `ScheduleBlock`/`PlanStore` versus `RawTimeline` |
-| Heartbeat and elapsed-time recovery | `src/artificial_life/runtime.py` (`LifeRuntime.heartbeat`, `run_due`) |
-| Activity progress and completion | Rate-based heartbeat progress plus `record_activity_progress` |
+| Schedule versus fact separation | `ScheduleBlock`/`PlanStore` as planning context; accepted execution facts in `RawTimeline` |
+| Heartbeat and elapsed-time recovery | `PersistentLifeAgent._heartbeat` delegates time/timeline work to `LifeRuntime.heartbeat(..., drive_schedule=False)` |
+| Activity lifecycle | `activity_life.py` canonical `ActivityNode` + `ExecutionSegment`; compact runtime activity map is a compatibility projection |
+| Structured planning | `planning.py` candidate set, schema parsing, status/time-window/parent validation, and application |
 | `reserved_free` state | `StateMode.RESERVED_FREE` and `state.transition` events |
 | Raw Timeline | `src/artificial_life/timeline.py`, dated JSONL with sequence/checksum validation |
 | Restart projection | Timeline replay on every `LifeRuntime` load, then atomic state/activity snapshots |
@@ -924,21 +1366,22 @@ keeping network LLM calls and random events opt-in.
 - Add interruption/checkpoint/resume orchestration.
 **Exit:** the representative interruption scenario passes across restart with no context leakage.
 
-### Phase 4 — Behavior decisions and deterministic action policy (V1 partial)
+### Phase 4 — Behavior decisions and deterministic action policy (implemented baseline)
 
-- Implement registered candidate actions, deterministic validation/policy, and decision audit.
+- Implement registered candidate actions, deterministic validation/policy, structured `PlanningProposal`, and decision audit.
 - Add bounded action execution and checkpoint/resume integration.
 
 **Exit:** behavior decisions are auditable, deterministic where possible, and never bypass Timeline commits.
 
-### Phase 5 — LLM gateway and light-novel-writer persona (Mock implemented; production adapter not started)
+### Phase 5 — LLM gateway and light-novel-writer persona (implemented baseline)
 
 - Add provider-neutral typed gateway, fake/recording provider, budgets, caching, redaction, retry/fallback, and tracing.
+- Add environment-configured local Ollama and DeepSeek Chat Completions adapters for dialogue, structured planning, and summaries, including streaming; current production uses fixed `deepseek-v4-flash`.
 - Add versioned prompts for goal proposals, summaries, behavior candidates, dialogue, and creative prose.
 - Configure the light-novel-writer persona, habits, writing activities, and evaluation scenarios as data/policy.
 - Run long-horizon simulation, fault injection, token/cost profiling, and tune call thresholds.
 
-**Exit:** the agent continues safely through provider outages, all LLM claims/actions are validated, and long-horizon behavior remains traceable and affordable.
+**Exit:** met for the current single-process baseline; provider retry/audit hardening and long-horizon profiling remain follow-up work.
 
 ## 21. Largest architectural risks
 
@@ -983,10 +1426,11 @@ Before accepting a future change, ask:
 
 ## 23. Immediate next step
 
-The deterministic kernel and V1 file-backed memory/context loop are now in
-place. The next safe increment is a real typed LLM adapter with provenance
-validation, followed by fault/replay tests; do not replace canonical text
-trees with a vector database.
+The deterministic kernel, canonical Activity/Execution Segment loop, structured
+Planning validation, file-backed memory/context loop, unified dialogue service,
+DeepSeek/Ollama adapters, streaming UI, and 30-minute local runner are now in
+place. The next safe increment is provider retry/audit policy and deeper
+fault/replay tests; do not replace canonical text trees with a vector database.
 
 ## 24. Persistent Life Agent V1 implementation map
 
@@ -1004,19 +1448,42 @@ implemented modules:
 | Core/User Core | `core_memory.py`: stable Markdown files with explicit merge only |
 | Retrieval | `retrieval.py`: deterministic router, propagated-score coarse-to-fine tree drill-down, Raw fallback |
 | Context | `context.py`: Self/User Context with Activity/Temporal paths and budgets |
-| Provider boundary | `llm.py`: `LLMProvider` plus deterministic `MockLLMProvider` |
+| Dialogue Service | `dialogue_service.py`: unified ingest, context, interruption/checkpoint, sync/stream response, persistence, and resume |
+| Provider boundary | `llm.py`: `LLMProvider`, fixed-model `DeepSeekProvider` for all production LLM purposes, local `OllamaProvider` edge adapter, and deterministic Mock fixture |
+| Planning | `planning.py`: candidate construction, schema-versioned `PlanningProposal`, validation, decision audit, and safe application |
 | Random hook | `random_events.py`: seed/hash-derived optional event checks, disabled by default |
-| Composition | `persistent_agent.py`: Heartbeat, memory sync, planning, context and demo facade; heartbeat sync is provider-free |
-| Local Web UI | `webui.py`: stdlib HTTP server, explicit message/Heartbeat commands, state/timeline views | Add auth, TLS, multi-user and production deployment later |
+| Heartbeat Runner | `runner.py`: stoppable daemon thread polling persisted timers; default cadence is 30 minutes |
+| Composition | `persistent_agent.py`: Heartbeat, memory sync, Dialogue Service, planning, context and demo facade |
+| Local Web UI | `webui.py`: stdlib HTTP server, JSON and SSE dialogue APIs, Enter-to-send UI, state/timeline views | Add auth, TLS, multi-user and production deployment later |
 
-The compact Phase 1 `state/state.json` projection is shared by the schedule
-runtime and the richer Activity tree.  Activity-tree transitions append normal
+The compact Phase 1 `state/state.json` projection is shared by the compatible
+runtime and the richer Activity tree. Persistent Heartbeat never asks the
+runtime to execute a Schedule directly. Activity-tree transitions append normal
 `state.transition` timeline facts; on restart the facade reconciles an active
-tree leaf into the projection.  An unknown active ID is treated as occupied by
-the deterministic schedule driver, so a scheduled block cannot start beneath
-an externally managed Activity.
+tree leaf into the projection. Schedule-linked canonical Activities may be
+mirrored into `state/activities.json` for old readers, but that map cannot drive
+execution.
 
-V1 leaves production provider adapters, full LLM semantic planning, vector
-search, authenticated/multi-user UI deployment, distributed execution, and
-high-concurrency writers out of scope. `README.md` and `docs/persistent_life_agent_v1_plan.md` are the user-facing
-runbook and detailed contract.
+The current implementation leaves provider retry/audit hardening,
+authenticated/multi-user UI deployment, distributed execution, and
+high-concurrency writers out of scope. Vector search is not a canonical memory
+dependency. Memory Cleanup and sleep/wake decisions are intentionally excluded
+from this Goal. `README.md` and `docs/persistent_life_agent_v1_plan.md` are the
+user-facing runbook and detailed contract.
+
+## User preference collection
+
+The desktop preferences settings page calls `page_run.run_from_page`. It records
+source scope, evidence and extraction judgments in the local preference rollout.
+`workflow.finalize` calls `PluginService.user_preferences` on the selected persona,
+which writes one concise sentence per preference to `memory/core/user.md`
+under Stable Preferences. Offline runs use the same writer under its workspace
+lease. Manual reviewed imports keep their existing entrypoint.
+
+`ContextBuilder.build_self` and `build_user` read this file when assembling the
+next model input. The current autonomous schedule and dialogue channel continue
+independently. The concise projection has a 1200-character budget and
+`user_preferences_get` pages the full section.
+
+See [the plugin README](../plugins/desktop-preferences/README.md) and
+[the code routing index](code-routing.md).

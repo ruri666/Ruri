@@ -76,17 +76,17 @@ class PersistentLifeAgent:
             raw_memory=self.raw,
         )
         self.retriever = FileTreeRetriever(self.memory_root, raw_memory=self.raw)
-        self.core = CoreMemoryStore(self.memory_root / "core_memory.md", title="Core Memory", defaults=DEFAULT_CORE)
-        self.user_core = CoreMemoryStore(self.memory_root / "user_core_memory.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
-        core_sections = self.core.read()
+        self.core = CoreMemoryStore(self.memory_root / "core/self.md", title="Core Memory", defaults=DEFAULT_CORE)
+        self.user_core = CoreMemoryStore(self.memory_root / "core/user.md", title="User Core Memory", defaults=DEFAULT_USER_CORE)
         profile = read_json(self.root / "persona.json", {})
         if profile:
-            core_sections["Identity"] = profile["definition"]
-            core_sections["Persona"] = profile["definition"]
-        self.core.write(core_sections)
-        self.user_core.write(self.user_core.read())
+            self.core.migrate_persona(profile["definition"])
+        elif not self.core.path.exists():
+            self.core.write({})
+        if not self.user_core.path.exists():
+            self.user_core.write({})
         self.random_events = random_events or RandomEventEngine()
-        self.cursor_path = self.memory_root / "cursors.json"
+        self.cursor_path = self.memory_root / "metadata/cursors.json"
         self.dialogue_checkpoint_root = self.root / "contexts" / "dialogue"
         self.dialogue = DialogueService(self)
         self.planning = PlanningService(self)
@@ -496,6 +496,8 @@ class PersistentLifeAgent:
         at: datetime | None = None,
         timeline_seq: int | None = None,
     ) -> RawRecord:
+        node = self.activities.tree.nodes.get(activity_id)
+        segments = node.metadata.get("execution_segments", []) if node else []
         record = self.raw.agent.append(
             recorded_at=at or self.clock.now(),
             kind=kind,
@@ -504,6 +506,7 @@ class PersistentLifeAgent:
             activity_id=activity_id,
             conversation_id=conversation_id,
             timeline_seq=timeline_seq,
+            metadata={"segment_id": segments[-1]["segment_id"]} if segments else {},
         )
         self._sync_raw_memory()
         return record
@@ -540,6 +543,8 @@ class PersistentLifeAgent:
         atomic_write_json(self.cursor_path, {"schema_version": 1, **cursor_data})
 
     def _append_timeline_events_to_raw(self, events: Iterable[Any]) -> None:
+        if self.raw.agent.scenes:
+            return  # Persona rollouts keep the experience; the timeline already owns scheduler facts.
         for event in events:
             payload = json.dumps(event.payload, ensure_ascii=False, sort_keys=True)
             self.raw.agent.append(

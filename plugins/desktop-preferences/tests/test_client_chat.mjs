@@ -79,7 +79,7 @@ test('Normal sample entrypoint uses returned window and writes Python-compatible
     };
     const output = join(directory, 'evidence.json');
     const result = await sampleChat(sky, { app: 'wechat', output, settingsPath: join(directory, 'settings.json') });
-    assert.equal(result.observations.length, 2);
+    assert.equal(result.observations.length, 1);
     assert.equal(result.acquisition, 'live-client-accessibility');
     const source = await readFile(output, 'utf8');
     assert.ok(!source.includes('I enjoy music production'));
@@ -87,10 +87,10 @@ test('Normal sample entrypoint uses returned window and writes Python-compatible
     assert.equal(result.deep_personal_reading, false);
     assert.ok(!Object.hasOwn(result, 'account_owner'));
     assert.ok(result.observations.some(item => item.kind === 'conversation-topic'));
-    assert.ok(result.observations.some(item => item.kind === 'conversation-context'));
+    assert.ok(!result.observations.some(item => item.kind === 'conversation-context'));
     assert.deepEqual(calls, ['get', 'capture']);
     const validation = spawnSync('python', ['-X', 'utf8', '-c',
-      "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from evidence import load_evidence; assert len(load_evidence(Path(sys.argv[2]))) == 2", new URL('..', import.meta.url).pathname.replace(/^\/(\w:)/, '$1'), output], { encoding: 'utf8' });
+      "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from evidence import load_evidence; assert len(load_evidence(Path(sys.argv[2]))) == 1", new URL('..', import.meta.url).pathname.replace(/^\/(\w:)/, '$1'), output], { encoding: 'utf8' });
     assert.equal(validation.status, 0, validation.stderr);
     await assert.rejects(sampleChat(sky, { app: 'wechat', output, settingsPath: join(directory, 'settings.json') }), /EEXIST/);
   } finally {
@@ -189,4 +189,68 @@ test('Occluded unsupported pane is refreshed once after explicit restoration', a
   assert.equal((await sampleChat(sky,{app:'wechat',restore:true})).status,'sampled');
   assert.equal(reads,2);
   assert.equal(activations,1);
+});
+
+test('Desktop lookback excludes old, future and undated messages and honors titles-only', () => {
+  const tree = `0 窗口 微信
+\t1 工具栏 导航
+\t\t2 按钮 Owner
+\t3 列表 会话
+\t\t4 列表项目 Group Value: Should not expose preview
+\t5 列表 消息
+\t\t6 列表项目 Old without timestamp
+\t\t\t7 按钮 Other
+\t\t8 列表项目 2026-11-24 12:00
+\t\t9 列表项目 Outside cutoff
+\t\t\t10 按钮 Other
+\t\t11 列表项目 2026-11-25 11:30
+\t\t12 列表项目 Within time window
+\t\t\t13 按钮 Other
+\t\t14 列表项目 Personal within window
+\t\t\t15 按钮 Owner
+\t\t16 列表项目 2026-11-25 12:30
+\t\t17 列表项目 Future
+\t\t\t18 按钮 Other`;
+  const policy = { enabled: true, as_of: new Date(2026, 10, 25, 12).toISOString(),
+    cutoff: new Date(2026, 10, 25, 11).toISOString() };
+  const shallow = parseChatTree(tree, { app: 'wechat', chatPolicy: policy });
+  assert.deepEqual(shallow.messages.map(message => message.excerpt), ['Within time window']);
+  const personal = parseChatTree(tree, { app: 'wechat', chatPolicy: policy, deepPersonalReading: true });
+  assert.deepEqual(personal.messages.map(message => message.excerpt), ['Within time window', 'Personal within window']);
+  const titlesOnly = parseChatTree(tree, { app: 'wechat', chatPolicy: { ...policy, enabled: false }, deepPersonalReading: true });
+  assert.deepEqual(titlesOnly.messages, []);
+  assert.equal(titlesOnly.topics[0].name, 'Group');
+});
+test('Windows CRLF trees and paged conversation lists have no 20-row cap', async () => {
+  let page = 0;
+  const window = { id: 42, app: 'WeChat.exe' };
+  const sky = {
+    list_windows: async () => [window],
+    get_window: async () => window,
+    get_window_state: async () => {
+      const rows = Array.from({length: 15}, (_, i) => `\t\t${i + 2} 列表项目 测试会话 ${page * 15 + i}`);
+      return {window, accessibility: {tree: ['0 窗口 微信', '\t1 列表 会话', ...rows].join('\r\n') + '\r\n'}};
+    },
+    scroll_conversations: async () => ++page < 2,
+  };
+  const report = await sampleChat(sky, {app: 'wechat', chatPolicy: {enabled: false, conversations: 0}});
+  assert.equal(report.status, 'sampled');
+  assert.equal(report.observations.length, 30);
+});
+
+test('private-only reading excludes group headers and ambiguous panes before message extraction', () => {
+  const chatPolicy = {enabled: true, private_only: true, speaker: 'self', messages: 10,
+    as_of: new Date(2026, 10, 25, 12).toISOString(), cutoff: new Date(2026, 10, 25, 11).toISOString()};
+  for (const app of ['qq', 'wechat']) {
+    const header = app === 'qq' ? '按钮 Friend\n\t5 工具栏 更多' : '文本 Friend';
+    const tree = '0 窗口 客户端\n\t1 工具栏 导航\n\t\t2 按钮 Owner' + (app === 'qq' ? '的头像' : '') +
+      '\n\t3 列表 会话\n\t4 ' + header + '\n\t6 按钮 个人资料\n\t7 ' +
+      (app === 'qq' ? '窗口 消息列表' : '列表 消息') +
+      '\n\t\t8 列表项目 11:30\n\t\t9 列表项目 测试正文\n\t\t\t10 按钮 Owner';
+    const parse = value => parseChatTree(value, {app, chatPolicy});
+    assert.equal(parse(tree).messages.length, 1);
+    assert.equal(parse(tree.replace('Friend', 'Friend (123)')).messages.length, 0);
+    assert.equal(parse(tree.replace('个人资料', '群公告')).messages.length, 0);
+    assert.equal(parse(tree.replace('个人资料', '更多')).messages.length, 0);
+  }
 });

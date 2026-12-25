@@ -26,7 +26,7 @@ class TemporalMemory:
         self.clock = clock or SystemClock()
         self.raw = raw_memory or RawMemory(self.root)
         self.provider = provider or MockLLMProvider()
-        self.store = TextTreeStore(self.root / "temporal_memory.md", "temporal", "Temporal Memory")
+        self.store = TextTreeStore(self.root / "trees/temporal.md", "temporal", "Temporal Memory")
         self.tree = self.store.load()
 
     def _save(self) -> None:

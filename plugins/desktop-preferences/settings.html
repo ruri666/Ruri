@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="settings-token" content="__SETTINGS_TOKEN__">
+<title>偏好采集设置</title>
+<link rel="stylesheet" href="/settings.css">
+<script type="module" src="/settings.js"></script>
+<main>
+  <header>
+    <h1>偏好采集设置</h1>
+    <p>选择哪些信息可以用来了解你的偏好。保存后，下次偏好采集会使用这些设置。</p>
+  </header>
+  <form id="settings">
+    <fieldset id="sources" disabled>
+      <legend>信息来源与读取深度</legend>
+      <p class="hint">私聊和群聊分别设置。会话数留空表示不限，填 0 跳过该类。正文填 0 只取标题。确认类型时可能需要打开会话并触发已读。</p>
+      <div class="sources-grid">
+        <section aria-labelledby="desktop">
+          <h2 id="desktop">电脑</h2>
+          <label><input type="checkbox" name="source" value="software"> 已安装软件与快捷方式</label>
+          <label><input type="checkbox" name="source" value="settings"> Windows 系统设置</label>
+          <label><input type="checkbox" name="source" value="chrome"> Chrome 浏览记录</label>
+          <label><input type="checkbox" name="source" value="edge"> Edge 浏览记录</label>
+          <label><input type="checkbox" name="source" value="qq"> QQ</label>
+          <label><input type="checkbox" name="source" value="wechat"> 微信</label>
+        </section>
+        <section aria-labelledby="android">
+          <h2 id="android">Android 手机</h2>
+          <label><input type="checkbox" name="source" value="android.apps"> 已安装应用</label>
+          <label><input type="checkbox" name="source" value="android.qq"> QQ</label>
+          <label><input type="checkbox" name="source" value="android.wechat"> 微信</label>
+        </section>
+      </div>
+    </fieldset>
+    <fieldset id="model-settings" disabled>
+      <legend>采集与模型</legend>
+      <label for="model">整理模型</label>
+      <input id="model" list="available-models" type="text" maxlength="80" placeholder="Codex 默认模型"
+             autocomplete="off" spellcheck="false">
+      <small>选择 follow-C 时，手动和定时采集的资料都将发给当前 C 提供商，可能包含私聊正文。留空仅使用 Codex。</small>
+      <datalist id="available-models"></datalist>
+      <label for="model-budget">每批整理范围</label>
+      <select id="model-budget">
+        <option value="7200">标准 · 7,200 字符</option>
+        <option value="24000">扩大 · 24,000 字符</option>
+        <option value="60000">深入 · 60,000 字符</option>
+      </select>
+      <p class="hint">各来源分批整理，超出单批范围的线索会继续处理。批次越多，模型调用次数越多。</p>
+    </fieldset>
+    <fieldset id="schedule-settings" disabled>
+      <legend>定时采集</legend>
+      <label><input type="checkbox" id="schedule-enabled"> 按间隔重新采集并整合偏好</label>
+      <label id="schedule-frequency" hidden>每隔 <input type="number" id="schedule-interval" min="1" max="525600" value="60" required> 分钟</label>
+      <p class="hint">使用保存时的人设和来源。设置服务运行时，关闭页面也会采集。</p>
+      <p id="schedule-next" class="hint"></p>
+    </fieldset>
+    <div class="actions">
+      <button id="start-run" type="button" disabled>开始采集并写入记忆</button>
+      <button type="submit" class="secondary" disabled>保存设置</button>
+      <a class="report-link" href="/memory" target="_blank" rel="noopener">打开偏好文件</a>
+      <p id="save-status" role="status">正在加载设置…</p>
+    </div>
+    <div class="run-result" id="run-result" hidden>
+      <p id="run-status" role="status"></p>
+      <a class="report-link" id="open-report" href="/report" target="_blank" rel="noopener" hidden>打开采集报告</a>
+      <ul id="run-details"></ul>
+      <p id="run-destination"></p>
+    </div>
+  </form>
+  <section class="diagnostics" aria-labelledby="phone">
+    <h2 id="phone">手机调试</h2>
+    <p>解锁 Android 手机，用 USB 连接电脑，在手机端确认 USB 调试授权。</p>
+    <button type="button" id="refresh" class="secondary">检测 Android 设备</button>
+    <p id="device-status" role="status"></p>
+    <div id="device-actions" class="device-actions" hidden>
+      <label for="device">设备</label><select id="device"></select>
+      <label for="app">试读客户端</label>
+      <select id="app"><option value="qq">QQ</option><option value="wechat">微信</option></select>
+      <button type="button" id="probe" class="secondary">按页面设置试读</button>
+    </div>
+    <p id="probe-status" role="status"></p>
+    <p>iPhone 直读当前不可用。</p>
+  </section>
+</main>
+<template id="app-options">
+  <label>应用时间范围
+    <select data-option="days"><option value="0">全量</option><option value="7">最近 7 天</option>
+      <option value="30">最近 30 天</option><option value="90">最近 90 天</option></select>
+  </label>
+</template>
+<template id="browser-options">
+  <label>最近浏览条数
+    <select data-option="limit"><option>20</option><option>50</option><option>100</option><option>250</option></select>
+  </label>
+</template>
+<template id="conversation-options">
+  <label>本轮最多打开 <input type="number" min="0" placeholder="不限" data-option="open_count"> 个会话</label>
+  <p class="hint">含识别类型的尝试。填 0 只查看列表。</p>
+  <section data-scope>
+    <h3></h3>
+    <label>搜索会话数 <input type="number" min="0" placeholder="不限" data-option="count"></label>
+    <label>每个会话正文 <input type="number" min="0" data-option="messages" required> 条</label>
+    <label>正文时间范围
+      <select data-option="minutes">
+        <option value="60">最近 1 小时</option><option value="1440">最近 24 小时</option>
+        <option value="10080">最近 7 天</option><option value="43200">最近 30 天</option>
+      </select>
+    </label>
+    <label>读取谁的发言
+      <select data-option="speaker"><option value="self">只读本人</option><option value="other">只读他人</option>
+        <option value="both">本人和他人</option></select>
+    </label>
+  </section>
+</template>
+</html>

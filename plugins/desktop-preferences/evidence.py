@@ -1,6 +1,7 @@
 """Bounded imports for desktop and phone preference evidence (standard library only)."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import re
 from contextlib import closing
 import hashlib
 import json
@@ -30,9 +31,11 @@ def load_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
 
-def import_chat(path, user_id, limit, excerpt_chars=160, deep_personal_reading=False):
+def import_chat(path, user_id, limit, excerpt_chars=160, deep_personal_reading=False, *, policy=None):
     if type(deep_personal_reading) is not bool:
         raise ValueError('deep_personal_reading must be boolean.')
+    if policy and not policy['enabled']:
+        raise ValueError('聊天正文读取已关闭，请先在偏好设置中开启。')
     document = load_json(path)
     if not isinstance(document, dict):
         raise ValueError('Expected a supported chat export JSON object.')
@@ -54,6 +57,8 @@ def import_chat(path, user_id, limit, excerpt_chars=160, deep_personal_reading=F
     if not isinstance(messages, list):
         raise ValueError('messages must be an array.')
     observations = []
+    cutoff = datetime.fromisoformat(policy['cutoff']) if policy else None
+    as_of = datetime.fromisoformat(policy['as_of']) if policy else None
     for index in range(len(messages)-1, -1, -1):
         message = messages[index]
         if not isinstance(message, dict):
@@ -79,8 +84,22 @@ def import_chat(path, user_id, limit, excerpt_chars=160, deep_personal_reading=F
             continue
         if not isinstance(content, str) or not content.strip():
             continue
+        raw_time = message.get('timestamp')
+        timestamp = None
+        if cutoff:
+            try:
+                if qce and str(raw_time).isdigit():
+                    seconds = int(raw_time)
+                    timestamp = datetime.fromtimestamp(seconds / 1000 if seconds >= 10**12 else seconds, timezone.utc)
+                elif isinstance(raw_time, str):
+                    timestamp = datetime.fromisoformat(raw_time)
+            except (ValueError, OSError, OverflowError):
+                continue
+            if timestamp is None or timestamp.tzinfo is None or not cutoff <= timestamp <= as_of:
+                continue
         observations.append(record('user-message' if own else 'conversation-context', '本人发言' if own else '对话中的他人发言', f'messages[{index}]',
-                                   excerpt=clean(content, min(excerpt_chars, 160)), speaker='self' if own else 'other', at=clean(message.get('timestamp'), 80)))
+                                   excerpt=clean(content, min(excerpt_chars, 160)), speaker='self' if own else 'other',
+                                   at=clean(raw_time, 80), **({'message_at': timestamp.isoformat()} if timestamp else {})))
         if len(observations) >= min(limit, 20):
             break
     return list(reversed(observations))
@@ -121,7 +140,11 @@ def import_history(path, limit):
         else:
             raise ValueError('Supported history databases: Chromium, Firefox, Safari. Export/copy an unlocked database.')
         observations = []
-        for row_id, url, title, visited in connection.execute(query, (limit,)):
+        if table in ('urls', 'moz_places'):
+            columns = {row[1] for row in connection.execute(f'PRAGMA table_info({table})')}
+            if 'visit_count' in columns:
+                query = query.replace(' FROM ', ', visit_count FROM ', 1)
+        for row_id, url, title, visited, *counts in connection.execute(query, (limit,)):
             try:
                 parsed = urlsplit(url)
                 host = parsed.hostname
@@ -129,8 +152,9 @@ def import_history(path, limit):
                 continue
             if parsed.scheme not in ('http', 'https') or not host:
                 continue
+            frequency = {'visit_count': counts[0]} if counts and isinstance(counts[0], int) and counts[0] > 0 else {}
             observations.append(record('browsing', title or host, f'{table} id={row_id}',
-                                       host=clean(host, 250), visit_time_raw=clean(visited, 80)))
+                                       host=clean(host, 250), visit_time_raw=clean(visited, 80), **frequency))
         return observations
 
 
@@ -138,30 +162,38 @@ def import_history_snapshot(path, limit):
     """Read a stable private copy when the browser holds its live database."""
     files = [path, Path(str(path) + '-wal'), Path(str(path) + '-journal')]
     with TemporaryDirectory(prefix='preference-history-') as directory:
-        for attempt in range(3):
-            before = {source: (source.stat().st_size, source.stat().st_mtime_ns) for source in files if source.exists()}
-            for source in files:
-                target = Path(directory) / source.name
-                if source in before:
-                    shutil.copyfile(source, target)
-                else:
-                    target.unlink(missing_ok=True)
-            after = {source: (source.stat().st_size, source.stat().st_mtime_ns) for source in files if source.exists()}
-            if before == after:
-                # Recover a copied rollback journal locally, without writing to the browser.
-                with closing(sqlite3.connect(Path(directory) / path.name, timeout=3)) as copy:
-                    check = copy.execute('PRAGMA quick_check').fetchone()
-                    if check != ('ok',):
-                        raise ValueError('Browser history snapshot failed integrity validation.')
-                return import_history(Path(directory) / path.name, limit)
-        raise ValueError('Browser history kept changing. Close it or provide an export.')
+        for source in files:
+            if source == path or source.exists():
+                shutil.copyfile(source, Path(directory) / source.name)
+        with closing(sqlite3.connect(Path(directory) / path.name, timeout=3)) as copy:
+            if copy.execute('PRAGMA quick_check').fetchone() != ('ok',):
+                raise ValueError('Browser history snapshot failed integrity validation.')
+        return import_history(Path(directory) / path.name, limit)
 
 
-def android_apps(adb, serial, limit):
+def android_apps(adb, serial, limit=None, *, days=0):
     result = subprocess.run([adb, '-s', serial, 'shell', 'pm', 'list', 'packages', '-3'],
                             capture_output=True, encoding='utf-8', errors='replace', timeout=30, check=True)
     packages = sorted({line[8:].strip() for line in result.stdout.splitlines() if line.startswith('package:')})
+    if days:
+        details = subprocess.check_output([adb, '-s', serial, 'shell', 'dumpsys', 'package', 'packages'],
+                                          encoding='utf-8', errors='replace', timeout=30)
+        return android_recent_apps(packages, details, days)[:limit]
     return [record('android-package', package, 'ADB pm list packages -3') for package in packages[:limit]]
+
+
+def android_recent_apps(packages, details, days, today=None):
+    today = today or datetime.now().date()
+    since = (today - timedelta(days=days)).isoformat()
+    installed = []
+    included = set(packages)
+    for block in re.split(r'^\s*Package \[', details, flags=re.M)[1:]:
+        package = block.partition(']')[0]
+        if package in included:
+            matches = re.findall(r'^\s*firstInstallTime=(\d{4}-\d{2}-\d{2})\b', block, re.M)
+            if matches and since <= min(matches) <= today.isoformat():
+                installed.append(record('android-package', package, 'ADB package firstInstallTime', installed_at=min(matches)))
+    return sorted(installed, key=lambda item: item['installed_at'], reverse=True)
 
 
 def load_evidence(path):
@@ -169,7 +201,7 @@ def load_evidence(path):
     if not isinstance(report, dict) or report.get('schema') != 'preference-evidence/v1':
         raise ValueError('Unsupported evidence report.')
     observations = report.get('observations')
-    if not isinstance(observations, list) or len(observations) > 2000:
+    if not isinstance(observations, list):
         raise ValueError('Invalid evidence observations.')
     evidence = {}
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -218,9 +250,10 @@ def observe(args):
         if args.output.resolve() == args.input.resolve():
             raise ValueError('Output must differ from input.')
         if args.kind == 'chat':
-            from chat_settings import read_settings
-            deep = read_settings(args.settings)['deep_personal_reading'] if args.deep_personal_reading is None else args.deep_personal_reading == 'on'
-            observations = import_chat(args.input, args.user_id, args.limit, args.excerpt_chars, deep)
+            from chat_settings import read_settings, chat_policy
+            settings = read_settings(args.settings)
+            deep = settings['deep_personal_reading'] if args.deep_personal_reading is None else args.deep_personal_reading == 'on'
+            observations = import_chat(args.input, args.user_id, args.limit, args.excerpt_chars, deep, policy=chat_policy(settings))
         elif args.kind == 'apps':
             observations = import_apps(args.input, args.limit)
         else:

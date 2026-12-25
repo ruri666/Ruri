@@ -1,0 +1,6 @@
+name: astrbot_plugin_artificial_life
+display_name: 人工生命对话通道
+desc: 将 QQ、微信平台消息转发到现有 Artificial Life 对话通道，复用人设、记忆与宿主模型。
+version: v0.1.0
+author: nekodex
+astrbot_version: '>=4.29.0'

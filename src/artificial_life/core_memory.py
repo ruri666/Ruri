@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -10,8 +11,6 @@ from .storage import atomic_write_text
 
 
 DEFAULT_CORE = {
-    "Identity": "",
-    "Persona": "",
     "Stable Personality": "",
     "Long-term Preferences": "",
     "Long-term Goals": "",
@@ -37,6 +36,30 @@ class CoreMemoryStore:
         self.title = title
         self.defaults = dict(defaults)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def migrate_persona(self, definition: str) -> None:
+        """Archive the old generated persona blocks and route notes once."""
+        if not self.path.exists():
+            self.write({})
+            return
+        original = self.path.read_text(encoding="utf-8")
+        if "## Identity\n" not in original and "## Persona\n" not in original:
+            return
+        archive = self.path.parent.parent / "metadata/core_before_migration.md"
+        if not archive.exists():
+            archive.parent.mkdir(exist_ok=True)
+            archive.write_bytes(self.path.read_bytes())
+        cleaned = original
+        for heading in ("Identity", "Persona"):
+            cleaned = cleaned.replace(f"## {heading}\n{definition.strip()}\n", "")
+        blocks = re.split(r"(?m)(?=^## )", cleaned)
+        kept = []
+        for block in blocks:
+            if block.startswith("## Important Experiences\n"):
+                block = re.sub(r"(?m)^\[.+?\] Sources: timeline:[\w.-]+\n- .+$", "", block)
+            if block.strip() and block.strip() not in definition:
+                kept.append(block.strip())
+        atomic_write_text(self.path, "\n\n".join(kept) + "\n")
 
     def read(self) -> dict[str, str]:
         if not self.path.exists():

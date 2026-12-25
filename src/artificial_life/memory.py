@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from .memory_layout import migrate_memory
 from .models import SCHEMA_VERSION, as_utc, iso
 
 
@@ -114,47 +115,35 @@ class RawDialogueStore:
         if stream not in {"agent", "user"}:
             raise ValueError("raw stream must be 'agent' or 'user'")
         self.stream = stream
-        self.path = Path(root) / f"{stream}_raw_dialogue.jsonl"
+        self.path = Path(root) / "raw" / f"{stream}_raw_dialogue.jsonl"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._cache: list[RawRecord] | None = None
-        self._cached_mtime: int | None = None
-        self._cached_size: int | None = None
+        self.scenes = (Path(root).parent / "persona.json").is_file()
+        self.paths = [self.path]
+        if self.scenes:
+            self.paths.append(self.path.with_name("dialogue.jsonl"))
+            if stream == "agent":
+                self.paths.append(self.path.with_name("life.jsonl"))
+        self._stamp = None
+
+    def _signature(self):
+        return tuple((path, path.stat().st_mtime_ns, path.stat().st_size)
+                     for path in self.paths if path.exists())
 
     def records(self) -> list[RawRecord]:
-        if not self.path.exists():
-            self._cache = []
-            return []
-        try:
-            stat = self.path.stat()
-            if (
-                self._cache is not None
-                and self._cached_mtime == stat.st_mtime_ns
-                and self._cached_size == stat.st_size
-            ):
-                return list(self._cache)
-        except OSError:
-            pass
-        result: list[RawRecord] = []
-        with self.path.open("r", encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, 1):
-                if not line.strip():
-                    continue
-                try:
-                    record = RawRecord.from_dict(json.loads(line))
-                except (ValueError, KeyError, json.JSONDecodeError) as exc:
-                    raise ValueError(f"invalid {self.stream} raw record at line {line_number}: {exc}") from exc
-                if record.stream != self.stream:
-                    raise ValueError(f"raw stream mismatch at line {line_number}")
-                result.append(record)
-        self._cache = result
-        try:
-            stat = self.path.stat()
-            self._cached_mtime = stat.st_mtime_ns
-            self._cached_size = stat.st_size
-        except OSError:
-            self._cached_mtime = None
-            self._cached_size = None
-        return list(result)
+        stamp = self._signature()
+        if self._stamp != stamp:
+            records = []
+            for path, _, _ in stamp:
+                with path.open(encoding="utf-8") as handle:
+                    for line in handle:
+                        if line.strip():
+                            row = json.loads(line)
+                            if row["stream"] == self.stream:
+                                records.append(RawRecord.from_dict(row))
+            self._cache = sorted(records, key=lambda record: record.record_id)
+            self._stamp = stamp
+        return list(self._cache)
 
     def append(
         self,
@@ -182,18 +171,15 @@ class RawDialogueStore:
             timeline_seq=timeline_seq,
             metadata=dict(metadata or {}),
         )
-        with self.path.open("a", encoding="utf-8") as handle:
+        path = self.path
+        if self.scenes:
+            path = path.with_name("dialogue.jsonl" if kind == "dialogue" or self.stream == "user" else "life.jsonl")
+        with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        if self._cache is not None:
-            self._cache.append(record)
-            try:
-                stat = self.path.stat()
-                self._cached_mtime = stat.st_mtime_ns
-                self._cached_size = stat.st_size
-            except OSError:
-                self._cache = None
+        self._cache.append(record)
+        self._stamp = self._signature()
         return record
 
     def append_many(self, records: Iterable[dict[str, Any]]) -> list[RawRecord]:
@@ -238,6 +224,7 @@ class RawMemory:
     def __init__(self, memory_root: Path | str) -> None:
         self.root = Path(memory_root)
         self.root.mkdir(parents=True, exist_ok=True)
+        migrate_memory(self.root)
         self.agent = RawDialogueStore(self.root, "agent")
         self.user = RawDialogueStore(self.root, "user")
 

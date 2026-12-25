@@ -37,7 +37,7 @@ test('One plugin invocation collects, synthesizes, commits canonical memory and 
     let captures = 0, generations = 0;
     const sky = { list_windows: async () => [window], get_window: async () => window,
       get_window_state: async () => { captures += 1; return { window, accessibility: { tree } }; } };
-    const text = '用户可能对音乐制作相关话题感兴趣。';
+    const text = '用户对音乐制作相关话题感兴趣。';
     const result = await runPreferences({ sources: ['qq'], depth: 'context' }, { sky,
       synthesize: async prepared => {
         generations += 1;
@@ -50,11 +50,11 @@ test('One plugin invocation collects, synthesizes, commits canonical memory and 
     assert.equal(captures, 1);
     assert.equal(generations, 1);
     const memory = await readFile(result.memory_file, 'utf8');
-    assert.ok(memory.includes(`[推测，待确认] ${text}`));
-    const bundle = JSON.parse(await readFile(join(workspace, result.source_ref), 'utf8'));
+    assert.ok(memory.includes(`- ${text}`));
+    const bundle = JSON.parse(await readFile(join(result.run, 'run.json'), 'utf8'));
     assert.equal(bundle.entries[0].status, 'inferred');
     assert.equal(bundle.entries[0].confidence, 'low');
-    assert.ok(bundle.entries[0].sources.every(source => source.includes('evidence-kind=')));
+    assert.ok(bundle.entries[0].sources.every(source => source.startsWith('evidence-')));
     const replay = await finishWorkflow(result.run, []);
     assert.deepEqual(replay, result);
     assert.equal(await readFile(result.memory_file, 'utf8'), memory);

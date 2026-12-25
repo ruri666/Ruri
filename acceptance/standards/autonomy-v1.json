@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "autonomy-evidence-v1",
+  "minimum_duration_seconds": 7200,
+  "maximum_dispatch_gap_seconds": 2,
+  "fatigue_coverage_at": 0.4,
+  "negative_mood_coverage_at": -0.25,
+  "positive_mood_coverage_at": 0.25,
+  "exploration_capabilities": ["public_knowledge", "numeric_calculation"],
+  "entertainment_capabilities": ["local_game"],
+  "require_independent_observation": true,
+  "user_acceptance": "pending",
+  "interpretation": "Counts establish recorded execution and scenario coverage only, never subjective value, truth of prose, naturalness, or statistical causal preference. Thresholds are this external standard's declared coverage conventions, not runtime rules."
+}

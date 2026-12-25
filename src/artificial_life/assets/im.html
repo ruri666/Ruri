@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>人工生命 · 消息接入</title>
+<style>
+  :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+  body { margin: 0; line-height: 1.6; }
+  main { max-width: 650px; margin: 4rem auto; padding: 0 1.25rem; }
+  h1 { font-size: 1.9rem; margin-bottom: 0; }
+  h2 { font-size: 1.22rem; margin: 0 0 .6rem; }
+  section { border: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); border-radius: 12px; padding: 1.25rem; margin: 1rem 0; }
+  button, input { font: inherit; padding: .4rem .65rem; margin: .2rem 0; }
+  button { cursor: pointer; }
+  img { display: block; width: min(240px,100%); background: white; margin-top: 1rem; }
+  [hidden] { display: none; }
+</style>
+<main>
+  <h1>消息接入</h1>
+  <p>当前人设 <strong id="persona">正在读取</strong> · <a href="http://127.0.0.1:8771/">打开人工生命对话</a></p>
+  <section>
+    <h2>QQ 私聊</h2>
+    <p id="qq-state">正在读取</p>
+    <p>在独立的 NapCat 中登录机器人 QQ，再绑定你用来与机器人聊天的 QQ 号。</p>
+    <p><a href="http://127.0.0.1:6100/webui/" target="_blank" rel="noopener">打开 QQ 登录</a> <button type="button" id="copy">复制面板登录令牌</button></p>
+    <form id="qq">
+      <label for="peer">你的 QQ 号</label>
+      <input id="peer" inputmode="numeric" pattern="[1-9][0-9]{4,11}" required autocomplete="off">
+      <button type="submit">绑定私聊</button>
+    </form>
+    <div id="qq-result" role="status"></div>
+  </section>
+  <section>
+    <h2>微信私聊</h2>
+    <p id="wechat-state">正在读取</p>
+    <button type="button" id="wechat">生成微信二维码</button>
+    <img id="qr" alt="微信绑定二维码" hidden>
+    <div id="wechat-result" role="status"></div>
+  </section>
+</main>
+<script>
+const element = id => document.getElementById(id);
+async function post(path, value = {}) {
+  const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(value)});
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || '请求失败');
+  return result;
+}
+async function refresh() {
+  try {
+    const state = await (await fetch('/api/status')).json();
+    element('persona').textContent = state.persona;
+    element('qq-state').textContent = state.qq ? '已绑定私聊' : '等待登录和绑定';
+    element('wechat-state').textContent = state.errors.wechat ? state.wechat + ' · 微信连接异常，正在重试' : state.wechat;
+    element('wechat').disabled = state.wechat === '已绑定';
+    if (state.wechat === '已绑定' || state.wechat.startsWith('扫码已结束')) element('qr').hidden = true;
+  } catch { element('persona').textContent = '接入服务不可用'; }
+}
+element('qq').onsubmit = async event => {
+  event.preventDefault();
+  try {
+    await post('/api/qq/bind', {peer: element('peer').value.trim()});
+    element('qq-result').textContent = '已绑定。请在 QQ 发一条消息验证。';
+    await refresh();
+  } catch (error) { element('qq-result').textContent = error.message; }
+};
+element('copy').onclick = async () => {
+  try {
+    await navigator.clipboard.writeText((await post('/api/qq/token')).token);
+    element('qq-result').textContent = '令牌已复制，可粘贴到 QQ 登录面板。';
+  } catch { element('qq-result').textContent = '无法写入剪贴板，请检查浏览器权限。'; }
+};
+element('wechat').onclick = async () => {
+  element('wechat').disabled = true;
+  element('wechat-result').textContent = '正在向微信请求二维码…';
+  try {
+    element('qr').src = (await post('/api/wechat/qr')).image;
+    element('qr').hidden = false;
+    element('wechat-result').textContent = '用手机微信扫码并确认。';
+    await refresh();
+  } catch (error) { element('wechat-result').textContent = error.message; }
+  finally { element('wechat').disabled = element('wechat-state').textContent === '已绑定'; }
+};
+refresh();
+setInterval(refresh, 2500);
+</script>
+</html>

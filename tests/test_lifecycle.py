@@ -186,3 +186,39 @@ def test_schedule_tree_rejects_cycles_and_invalid_parent_windows():
     parent.metadata["parent_schedule_id"] = "p"
     with pytest.raises(ValueError, match="cycle"):
         SchedulePlan([parent])
+
+
+@pytest.mark.parametrize("primary,secondary", [(20, 80), (80, 20), (0, 12)])
+def test_quota_wait_and_recovery(tmp_path, monkeypatch, primary, secondary):
+    service, life, clock = fixture(tmp_path)
+    life.quota_cli = "codex"
+    quota = dict(primary=primary, secondary=secondary)
+    monkeypatch.setattr("artificial_life.lifecycle.read_remaining", lambda _: quota.copy())
+    life.tick()
+    assert life.state["phase"] == "quota_wait"
+    assert not life.host.calls
+    service.call("dialogue_begin", {"text": "你好"})
+    life.dialogue.tick()
+    assert [call["kind"] for call in life.host.calls] == ["reply"]
+    quota.update(primary=21, secondary=21)
+    life.tick()
+    assert len(life.host.calls) == 1
+    clock.set(clock.now() + timedelta(minutes=1))
+    life.tick()
+    assert life.host.calls[-1]["kind"] == "plan"
+
+
+def test_quota_unavailable_and_manual_pause(tmp_path, monkeypatch):
+    service, life, clock = fixture(tmp_path)
+    life.quota_cli = "codex"
+    def unavailable(_):
+        raise OSError()
+    monkeypatch.setattr("artificial_life.lifecycle.read_remaining", unavailable)
+    life.tick()
+    assert life.state["phase"] == "quota_wait"
+    service.call("lifecycle_control", {"action": "pause"})
+    clock.set(clock.now() + timedelta(minutes=2))
+    monkeypatch.setattr("artificial_life.lifecycle.read_remaining", lambda _: dict(primary=90, secondary=90))
+    life.tick()
+    assert life.state["phase"] == "paused"
+    assert not life.host.calls

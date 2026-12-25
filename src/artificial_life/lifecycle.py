@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from .host import Host, Interrupted
+from .host import CodexHost, Host, Interrupted
+from .quota import read_remaining
 from .activity_plugins import ActivityPlugins
 from .dialogue_worker import DialogueWorker
 from .models import Goal, GoalLevel, GoalStatus, ScheduleBlock, ScheduleStatus, as_utc, iso
@@ -18,10 +19,12 @@ from . import affect
 
 
 class Lifecycle:
-    def __init__(self, service, host: Host, interval: int = 1800, retry: int = 60, mode=None):
+    def __init__(self, service, host: Host, interval: int = 1800, retry: int = 60, mode=None, quota_cli=None):
         if interval < 1 or retry < 1:
             raise ValueError("interval/retry must be positive")
         self.service, self.agent, self.host = service, service.agent, host
+        self.quota_cli = host.executable if isinstance(host, CodexHost) else quota_cli
+        self.native_routing = getattr(host, "models", None) is not None
         self.agent.host_decides_activities = True
         self.interval, self.retry = interval, retry
         self.plugins = None if getattr(host, "native_execution", False) else ActivityPlugins(self.agent.root)
@@ -35,6 +38,7 @@ class Lifecycle:
         self.stop_event, self.cancel = threading.Event(), threading.Event()
         self.pulse = threading.Event()
         self.thread = None
+        self.memory_thread = None
         if self.state.get("quiet_wait"):
             previous = self.state["quiet_wait"]
             self.fact("lifecycle.legacy_wait_released", {"previous": previous, "reason": "user requires continuous engagement"})
@@ -89,6 +93,10 @@ class Lifecycle:
         self.stop_event.clear()
         self.pulse.set()
         self.dialogue.start()
+        if "C" in (getattr(self.host, "models", None) or {}):
+            from .memory_review import run_reviews
+            self.memory_thread = threading.Thread(target=run_reviews, args=(self,), daemon=True)
+            self.memory_thread.start()
         self.thread = threading.Thread(target=self.run, name="artificial-life-executor", daemon=True)
         self.thread.start()
 
@@ -117,6 +125,8 @@ class Lifecycle:
         self.cancel.set()
         self.pulse.set()
         self.dialogue.stop()
+        if self.memory_thread:
+            self.memory_thread.join(15)
         if self.thread:
             self.thread.join(15)
 
@@ -144,6 +154,16 @@ class Lifecycle:
         return [{"path": str(p.relative_to(self.agent.root)), "text": p.read_text(encoding="utf-8-sig")[-5000:]} for p in paths]
 
     def tick(self):
+        if self.quota_cli:
+            with self.agent.lock:
+                if (self.stop_event.is_set() or not self.state.get("enabled", True)
+                        or self.agent.clock.now() < as_utc(self.state["next_wake_at"])):
+                    return
+            # Keep the account request outside the shared dialogue lock.
+            try:
+                remaining = read_remaining(self.quota_cli)
+            except (OSError, ValueError, KeyError, TypeError):
+                remaining = None
         with self.agent.lock:
             self.cancel.clear()
             now = self.agent.clock.now()
@@ -151,6 +171,16 @@ class Lifecycle:
                 return
             if not self.state.get("enabled", True) or now < as_utc(self.state["next_wake_at"]):
                 return
+            if self.quota_cli:
+                if remaining is None or min(remaining.values()) <= 20:
+                    if self.state.get("phase") != "quota_wait":
+                        self.fact("lifecycle.quota_wait", {"remaining": remaining})
+                    self.save(phase="quota_wait", quota_remaining=remaining,
+                              next_wake_at=iso(now + timedelta(minutes=1)))
+                    return
+                if self.state.get("phase") == "quota_wait":
+                    self.fact("lifecycle.quota_recovered", {"remaining": remaining})
+                self.save(phase="waiting", quota_remaining=remaining)
             if self.state.get("quiet_wait"):
                 self.save(quiet_wait=None)
             leaves = [] if self.state.get("needs_replan") else [a for a in self.agent.activities.unfinished() if not a.children]
@@ -158,7 +188,8 @@ class Lifecycle:
                 future, eligible = [], []
                 for item in leaves:
                     windows = [b for b in self.agent.runtime.schedule.all() if b.metadata.get("activity_id") == item.activity_id]
-                    cadence_ready = self.state["mode"] == "continuous" and windows and windows[0].metadata.get("cadence_generated")
+                    cadence_ready = (not self.native_routing and self.state["mode"] == "continuous"
+                                     and windows and windows[0].metadata.get("cadence_generated"))
                     if item.status == "planned" and windows and windows[0].start_at > now and not cadence_ready:
                         future.append(windows[0].start_at)
                     else:
@@ -180,10 +211,10 @@ class Lifecycle:
                     if activity.status != "active":
                         self.service.activity_start(activity.activity_id)
                     self._ensure_window(activity.activity_id, now)
-                    request = {"kind": "work", "activity": {"id": activity.activity_id, "name": activity.name, "goal": activity.goal},
+                    request = {"kind": "work", "activity": {"id": activity.activity_id, "archive_id": activity.metadata.get("archive_id",""), "archive_name": activity.metadata.get("archive_name",activity.name), "project": activity.metadata.get("codex_project") or activity.parent_activity or activity.activity_id, "resources": activity.metadata.get("resources", []), "name": activity.name, "goal": activity.goal},
                                "context": self._context(), "recent_work": self._recent_work(), "work_started_at": iso(now),
                                "activity_profile": affect.profile(activity.metadata.get("activity_profile")), "affect_contract": True,
-                               "proactive_contract": True, "proactive_available": self._proactive_available()}
+                               "proactive_contract": not self.native_routing, "proactive_available": not self.native_routing and self._proactive_available()}
                     origin = activity.metadata.get("user_service")
                     if origin and origin.get("conversation_id") == request["context"]["base"].get("exploration", {}).get("conversation_id"):
                         request["activity"]["user_connection"] = {
@@ -221,7 +252,7 @@ class Lifecycle:
             request["input_signature"] = input_signature(self.agent)
             request["engagement_contract"] = {"always_engaged":True, "global_wait":False,
                 "recovery_mode":"leisure", "replanning_required":bool(self.state.get("needs_replan"))}
-            if request["kind"] == "work":
+            if request["kind"] == "work" and not self.native_routing:
                 request["allow_discovery"] = True
                 request["routing_contract"] = True
                 remaining = [a for a in self.agent.activities.unfinished() if not a.children and a.activity_id != activity.activity_id]
@@ -229,17 +260,19 @@ class Lifecycle:
                     "activity_profile":affect.profile(a.metadata.get("activity_profile"))} for a in remaining]
                 request["default_activity_id"] = remaining[0].activity_id if remaining else None
                 request["state_guidance"] = affect.suggested_load(self.agent.runtime.state, request["activity_profile"], 0)
+            if self.native_routing and "C" not in self.host.models and request["kind"] in {"plan", "route"}:
+                self._offer_memory_source(request)
             if self.plugins and self.plugins.entries and request["kind"] in {"plan", "route"}:
                 request["plugin_capabilities"] = self.plugins.catalog()
                 request["recent_plugin_results"] = self._plugin_results(None, include_recent=True)
             elif self.plugins and self.plugins.entries and request.get("allow_discovery"):
                 request["available_capabilities"] = self.plugins.catalog()
             control_window = self._control_window(request["kind"], now) if request["kind"] in {"plan", "route"} else None
-            self.fact("lifecycle.step_started", {"kind": request["kind"], "host": self.host.name})
+            self.fact("lifecycle.step_started", self._step_identity(request))
         # No canonical lock is held while the model runs; UI and user input remain responsive.
         receipt = None
         model_request = None
-        if request.get("plugin_action") and self.plugins is not None:
+        if not self.native_routing and request.get("plugin_action") and self.plugins is not None:
             action = request["plugin_action"]
             previous = None
             try:
@@ -298,14 +331,15 @@ class Lifecycle:
                           route_next_id=cycle+"-1", route_signature=affect.signature(self.agent.runtime.state), route_authorized_root=cycle)
             else:
                 outcome = self._validate_outcome(result.get("outcome"), request, receipt)
+                discoveries = result.get("discoveries", [])
+                for proposal in discoveries:
+                    self._validate_plan(proposal)
                 from .deliverables import validate as validate_files, persist as persist_files
                 validate_files(result.get("deliverables", []))
                 deliverables = persist_files(self.agent.root, activity.activity_id, result.get("deliverables", []))
                 reported_experience = affect.experience(result.get("experience"))
                 message = result.get("proactive_message", "")
                 message = message if isinstance(message, str) else ""
-                discoveries = result.get("discoveries", [])
-                discoveries = discoveries if isinstance(discoveries, list) else []
                 body = result.get("body", "")
                 body = body if isinstance(body, str) else ""
                 assessment = self._assess_outcome(outcome)
@@ -358,7 +392,9 @@ class Lifecycle:
                           next_wake_at=iso(self.agent.clock.now()+timedelta(
                               seconds=0 if self.state["mode"] == "continuous" else self.interval)))
                 self._backoff_empty_results(request["input_signature"])
-            self.fact("lifecycle.step_completed", {"kind": request["kind"], "host": self.host.name})
+            if self.native_routing and "C" not in self.host.models and request["kind"] in {"plan", "route"}:
+                self._save_memory_note(request.get("memory_source"), result.get("memory_note"))
+            self.fact("lifecycle.step_completed", self._step_identity(request))
             self.save(failures=0)
             self.service.structure_get()
             if self.state["mode"] == "continuous" and not self.state.get("quiet_wait"):
@@ -379,8 +415,52 @@ class Lifecycle:
             self.save(needs_replan=True, phase="planning_required", next_wake_at=iso(self.agent.clock.now()))
 
     def _route_request(self, eligible, default):
-        # Next-step choice is carried by every work result, not a state threshold.
-        return None
+        if not self.native_routing:
+            # Legacy hosts can return the next-step choice with their work result.
+            return None
+        return {"kind": "route", "context": self._context(), "recent_work": self._recent_work(),
+                "default_activity_id": default.activity_id,
+                "route_candidates": [{"activity_id": item.activity_id, "name": item.name, "goal": item.goal,
+                    "activity_profile": affect.profile(item.metadata.get("activity_profile"))}
+                    for _, item in eligible]}
+
+    def _step_identity(self, request):
+        kind = request["kind"]
+        fields = {"kind": kind, "host": self.host.name}
+        if self.native_routing:
+            from .native_host import MODEL_ROLES
+            role = MODEL_ROLES[kind]
+            fields.update(model_role=role, model=self.host.models.get(role, {}).get("model", role))
+        return fields
+
+    def _offer_memory_source(self, request):
+        recent = {item["path"]: item["text"] for item in request["recent_work"]}
+        for event in reversed(self.agent.runtime.timeline.events()):
+            if event.event_type != "lifecycle.artifact_committed":
+                continue
+            artifact = event.payload.get("path")
+            if not isinstance(artifact, str):
+                continue
+            path = Path(artifact).resolve()
+            if not path.is_relative_to(self.agent.root):
+                continue
+            excerpt = recent.get(str(path.relative_to(self.agent.root)))
+            ref = f"timeline:{event.id}"
+            if excerpt and ref not in self.agent.core.read()["Important Experiences"]:
+                if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == event.payload.get("sha256"):
+                    request["memory_source"] = {"ref": ref, "excerpt": excerpt[:1600],
+                                                "outcome": event.payload.get("outcome", {})}
+                return
+
+    def _save_memory_note(self, source, note):
+        if not source or not isinstance(note, str) or not 1 <= len(note.strip()) <= 240 or not note.isprintable():
+            return
+        ref = source["ref"]
+        if ref not in self.agent.core.read()["Important Experiences"]:
+            try:
+                self.agent.merge_core("Important Experiences", "- " + note.strip(), source_refs=[ref])
+            except OSError as exc:
+                self.fact("lifecycle.memory_update_failed", {"source_ref": ref, "error": type(exc).__name__})
 
     def _apply_route(self, result, request):
         decision = self._validate_routing(result, request)
@@ -628,9 +708,13 @@ class Lifecycle:
         exploration = exploration or settings(self.agent.root)
         if exploration["mode"] == "user_service":
             origin["user_service"] = assess_intent(self.agent.raw, exploration["conversation_id"], result.get("service_intent"))
-            root_node = self.agent.activities.get(cycle)
-            root_node.metadata["user_service"] = origin["user_service"]
-            self.agent.activities._put(root_node)
+        root_node = self.agent.activities.get(cycle)
+        intent = origin.get("user_service", {})
+        if intent:
+            root_node.metadata["user_service"] = intent
+        root_node.metadata["motivation"] = result.get("planning_decision", {}).get("reason") or intent.get("need")
+        root_node.metadata["source_refs"] = intent.get("verified_source_refs", [])
+        self.agent.activities._put(root_node)
         if discovery_source:
             origin["discovery_source"] = discovery_source
         stride = 0 if self.state["mode"] == "continuous" else self.interval
@@ -643,6 +727,11 @@ class Lifecycle:
             self.agent.create_activity(activity_id=child, name=step, goal=goal, parent_activity=cycle)
             node = self.agent.activities.get(child)
             node.metadata["activity_profile"] = activity_profile
+            node.metadata.update(archive_id=result.get("archive_id",""),archive_name=result.get("archive_name") or name)
+            if result.get("continue_project"):
+                node.metadata["codex_project"] = result["continue_project"]
+            if result.get("resources"):
+                node.metadata["resources"] = result["resources"]
             if "user_service" in origin:
                 node.metadata["user_service"] = origin["user_service"]
             self.agent.activities._put(node)
@@ -676,7 +765,7 @@ class Lifecycle:
                         self.agent.runtime.plan_store.save_goals(self.agent.runtime.goals)
                 parent_id = parent.parent_activity
                 continue
-            self._complete_record(parent_id, "全部子活动均已完成：" + ", ".join(c.activity_id for c in children))
+            self._complete_record(parent_id, "全部子活动均已完成：" + "、".join(c.name for c in children))
             for block in self.agent.runtime.schedule.all():
                 if block.metadata.get("activity_root_id") == parent_id:
                     goal = self.agent.runtime.goals.get(block.goal_id)
@@ -700,7 +789,7 @@ class Lifecycle:
     def run(self):
         with self.agent.lock:
             self.fact("lifecycle.started", {"host": self.host.name})
-            self.save(phase="waiting", last_error=None)
+            self.save(phase="waiting" if self.state.get("enabled", True) else "paused", last_error=None)
         try:
             while not self.stop_event.is_set():
                 self.pulse.wait()

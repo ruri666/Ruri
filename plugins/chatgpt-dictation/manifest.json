@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "人工生命 · ChatGPT 听写",
+  "version": "1.3.2",
+  "permissions": ["storage"],
+  "background": {"service_worker": "bridge.js"},
+  "content_scripts": [
+    {"matches": ["http://127.0.0.1/*"], "js": ["panel.js"]},
+    {"matches": ["https://chatgpt.com/*"], "js": ["dictate.js"], "run_at": "document_start"},
+    {"matches": ["https://chatgpt.com/*"], "js": ["stream.js"], "run_at": "document_start", "world": "MAIN"}
+  ]
+}

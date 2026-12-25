@@ -126,3 +126,76 @@ def test_webui_streams_dialogue_and_enter_sends(tmp_path: Path):
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def test_persona_memory_transfer_and_confirmed_delete(tmp_path):
+    from artificial_life.personas import PersonaManager
+
+    manager = PersonaManager(tmp_path)
+    manager.create_persona("one", "One", "Original")
+    manager.set_active_persona_id("one")
+    source = manager.get_workspace("one")
+    note = source / "memory" / "notes" / "example.md"
+    note.parent.mkdir()
+    note.write_text("original")
+    server = create_server(PersistentLifeAgent(source, provider=MockLLMProvider()),
+                           WebUIConfig(port=0), persona_manager=manager)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}/api/personas/"
+    try:
+        status, result = call(url, "create", method="POST", body={
+            "persona_id": "two", "definition": "New", "memory_from": "one"})
+        assert status == 200, result
+        assert server.agent.runtime.config.persona == "New"
+        target = manager.get_workspace("two")
+        copied = target / note.relative_to(source)
+        assert copied.read_text() == "original"
+        copied.write_text("changed")
+        assert note.read_text() == "original"
+        body = {"persona_id": "two"}
+        assert call(url, "delete", method="POST", body=body)[0] == 400
+        assert copied.exists()
+        body["confirm_delete"] = "two"
+        assert call(url, "delete", method="POST", body=body)[0] == 200
+        assert not target.exists()
+        assert manager.get_active_persona_id() == "one"
+        assert note.read_text() == "original"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_failed_memory_copy_leaves_no_persona(tmp_path, monkeypatch):
+    import pytest
+    from artificial_life.personas import PersonaManager, resolve_workspace
+
+    manager = PersonaManager(tmp_path)
+    resolve_workspace(tmp_path, "one", "Original")
+    assert [p["id"] for p in manager.list_personas()] == ["one"]
+
+    def fail_copy(source, destination):
+        destination.mkdir()
+        raise OSError("copy failed")
+
+    monkeypatch.setattr("shutil.copytree", fail_copy)
+    with pytest.raises(OSError):
+        manager.create_persona("two", "Two", "New", memory_from="one")
+    assert not (manager.personas_dir / "two").exists()
+    with pytest.raises(ValueError):
+        manager.get_workspace("../outside")
+
+
+def test_legacy_memory_moves_once(tmp_path):
+    from artificial_life.personas import PersonaManager
+
+    (tmp_path / "manifest.json").write_text("{}")
+    old = tmp_path / "memory"
+    old.mkdir()
+    (old / "note.md").write_text("legacy")
+    manager = PersonaManager(tmp_path)
+    manager.ensure_layout()
+    manager.ensure_layout()
+    assert not old.exists()
+    assert (manager.get_workspace("lindeng") / "memory/note.md").read_text() == "legacy"

@@ -16,7 +16,7 @@ from .models import iso
 from .persistent_agent import PersistentLifeAgent
 from .runner import HeartbeatRunner
 from .runtime import RuntimeConfig
-from .storage import atomic_write_json
+from .storage import atomic_write_json, read_json
 
 
 class HarnessProvider:
@@ -41,7 +41,6 @@ def load_agent(root: Path, *, harness: bool = False, heartbeat_interval: timedel
         agent = PersistentLifeAgent(root, provider=provider)
         agent.configure_heartbeat_interval(interval)
         return agent
-    from .storage import read_json
     profile = read_json(root / "persona.json", {})
     return PersistentLifeAgent.initialize(root, provider=provider, config=RuntimeConfig(
         heartbeat_interval=interval, persona=profile.get("definition", "")))
@@ -234,17 +233,28 @@ class PluginService:
     def timeline(self, limit: int = 50):
         return {"events": [event.to_dict() for event in self.agent.runtime.timeline.events()[-max(1, min(200, limit)):]]}
 
-    def dialogue_history(self, conversation_id: str = "default", limit: int = 100):
+    def dialogue_history(self, conversation_id: str = "default", limit: int = 100, before: str | None = None):
         conversation_id = conversation(conversation_id)
         records = [r for r in self.agent.raw.agent.records() + self.agent.raw.user.records() if r.conversation_id == conversation_id]
         records.sort(key=lambda r: (r.recorded_at, 0 if r.role == "user" else 1, r.record_id))
-        return {"conversation_id": conversation_id, "records": [r.to_dict() for r in records[-max(1, min(200, limit)):]]}
+        end = len(records) if before is None else next((i for i, r in enumerate(records) if r.record_id == before), 0)
+        start = max(0, end - max(1, min(200, limit)))
+        return {"conversation_id": conversation_id, "has_more": start > 0,
+                "records": [r.to_dict() for r in records[start:end]]}
+
 
     def memory_search(self, query: str, memory_type: str = "mixed", conversation_id: str | None = None):
         if memory_type not in {"mixed", "activity", "temporal", "conversation"}:
             raise ValueError("invalid memory_type")
-        return retrieval_to_dict(self.agent.retriever.retrieve(text(query), memory_type=memory_type,
-                                conversation_id=conversation(conversation_id) if conversation_id is not None else None))
+        from .exploration import settings
+        from .memory_review import index, memory_path
+        owner = conversation(conversation_id) if conversation_id is not None else settings(self.agent.root)["conversation_id"]
+        result = retrieval_to_dict(self.agent.retriever.retrieve(text(query), memory_type=memory_type,
+                                   conversation_id=conversation_id))
+        if memory_type == "mixed":
+            entries = read_json(memory_path(self.agent.root, owner), {}).get("entries", {})
+            result["long_term"] = index(entries, query)
+        return result
 
     def context_get(self, kind: str = "self", conversation_id: str = "default", query: str | None = None):
         if kind not in {"self", "user"}:
@@ -253,9 +263,10 @@ class PluginService:
             return self.agent.build_self_context(query=query, now=self.agent.clock.now()).to_dict()
         return self.agent.build_user_context(conversation_id=conversation(conversation_id), query=query, now=self.agent.clock.now()).to_dict()
 
-    def user_preferences(self, entries: list, review: str | None = None):
+    def user_preferences(self, entries: list, review: str | None = None, apply: bool = False,
+                         revision: str | None = None, expected_root: str | None = None):
         from .user_preferences import review_preferences
-        return review_preferences(self.agent, entries, review)
+        return review_preferences(self.agent, entries, review, apply=apply, revision=revision, expected_root=expected_root)
 
     def user_preferences_get(self, query: str = "", offset: int = 0, limit: int = 10):
         from .user_preferences import get_preferences
@@ -293,8 +304,8 @@ class PluginService:
         if any(json.loads(p.read_text(encoding="utf-8")).get("status") == "pending" for p in self._turns().glob("*.json")):
             raise ValueError("Finish or cancel the pending dialogue turn first")
 
-    def dialogue_begin(self, text: str, conversation_id: str = "default", execution_owner: str = "auto"):
-        self._require_no_turn()
+    def dialogue_begin(self, text: str, conversation_id: str = "default", execution_owner: str = "auto", origin: str | None = None,
+                       *, dispatch_receipt: dict[str, str] | None = None, web_batch=False):
         if execution_owner not in {"auto", "host", "service"}:
             raise ValueError("execution_owner must be auto, host or service")
         if execution_owner == "auto":
@@ -302,11 +313,29 @@ class PluginService:
             execution_owner = "host" if native else "service"
         conversation_id = conversation(conversation_id)
         prepared = self.agent.dialogue._validate(text, conversation_id, None)
-        turn = self.agent.dialogue._prepare(*prepared)
+        batch = {}
+        if web_batch:
+            ids = []
+            for pending in self.state()["pending_turns"]:
+                previous_id = pending["turn_id"]
+                _, previous = self._read_turn(previous_id)
+                if previous["conversation_id"] != conversation_id or "web_messages" not in previous:
+                    raise ValueError("Finish or cancel the pending dialogue turn first")
+                ids = previous["web_messages"]
+                self.dialogue_cancel(previous_id)
+                if self.dialogue_worker and self.dialogue_worker.state.get("active_turn") == previous_id:
+                    self.dialogue_worker.cancel.set()
+        else:
+            self._require_no_turn()
+        turn = self.agent.dialogue._prepare(*prepared, origin=origin)
+        if web_batch:
+            batch = {"web_messages": [*ids, turn.user.record_id],
+                     "reply_after": iso(self.agent.clock.now() + timedelta(seconds=3))}
         turn_id = uuid4().hex
         atomic_write_json(self._turns() / f"{turn_id}.json", {"status": "pending", "conversation_id": conversation_id,
                           "user_record_id": turn.user.record_id, "checkpoint": turn.checkpoint, "moment": iso(turn.moment),
-                          "execution_owner": execution_owner})
+                          "execution_owner": execution_owner, **batch,
+                          **({"dispatch_receipt": dispatch_receipt} if dispatch_receipt else {})})
         if self.dialogue_worker and execution_owner == "service":
             self.dialogue_worker.notify()
         return {"turn_id": turn_id, "user": turn.user.to_dict(), "context": turn.context.to_dict()}
@@ -319,7 +348,8 @@ class PluginService:
             raise ValueError("unknown turn_id")
         return path, json.loads(path.read_text(encoding="utf-8"))
 
-    def dialogue_receive(self, source_id: str, text: str, conversation_id: str, persona_id: str):
+    def dialogue_receive(self, source_id: str, text: str, conversation_id: str, persona_id: str,
+                         dispatch_receipt: dict[str, str] | None = None):
         """Idempotent IM ingress; delegates execution exclusively to dialogue."""
         import hashlib
         if persona_id != self.agent.root.name:
@@ -328,6 +358,16 @@ class PluginService:
         self.agent.dialogue._validate(text, conversation_id, None)
         if not isinstance(source_id, str) or not 1 <= len(source_id) <= 512:
             raise ValueError("source_id must contain 1..512 characters")
+        if dispatch_receipt is not None:
+            if (not isinstance(dispatch_receipt, dict) or set(dispatch_receipt) - {"source_id", "state", "thread_id"}
+                or not re.fullmatch(r"[a-f0-9]{64}", source_id) or dispatch_receipt.get("source_id") != source_id
+                or not text.lstrip().startswith("任务分发")
+                or dispatch_receipt.get("state") not in ("queued", "opening", "running", "completed", "failed",
+                                                        "interrupted", "uncertain", "unconfirmed", "needs_task")):
+                raise ValueError("Invalid task dispatch receipt binding or state")
+            thread_id = dispatch_receipt.get("thread_id", "")
+            if not isinstance(thread_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{0,80}", thread_id):
+                raise ValueError("Invalid dispatch thread ID")
         key = hashlib.sha256(source_id.encode()).hexdigest()
         path = self.agent.root / "runtime/im-inbox" / (key + ".json")
         fingerprint = hashlib.sha256(json.dumps([text, conversation_id, persona_id], ensure_ascii=False).encode()).hexdigest()
@@ -342,7 +382,7 @@ class PluginService:
         # automatically replayed as a second user message.
         self._require_no_turn()
         atomic_write_json(path, {"fingerprint": fingerprint, "status": "reserved"})
-        turn = self.dialogue_begin(text, conversation_id, execution_owner="service")
+        turn = self.dialogue_begin(text, conversation_id, execution_owner="service", dispatch_receipt=dispatch_receipt)
         atomic_write_json(path, {"fingerprint": fingerprint, "turn_id": turn["turn_id"], "status": "accepted"})
         return self.dialogue_status(turn["turn_id"], conversation_id, persona_id)
 
@@ -373,7 +413,10 @@ class PluginService:
                              checkpoint["activity_id"] if checkpoint else None,
                              checkpoint["checkpoint_id"] if checkpoint else None)
         provider = self.lifecycle.host.name if self.lifecycle else "harness"
-        response = self.agent.dialogue._finish(turn, reply, provider, None).to_dict()
+        models = getattr(self.lifecycle.host, "models", None) if self.lifecycle else None
+        if models is not None and value.get("execution_owner") == "service":
+            provider = models["A"]["model"]
+        response = self.agent.dialogue._finish(turn, reply, provider, None, value.get("web_messages")).to_dict()
         atomic_write_json(path, {**value, "status": "committed", "response": response})
         return response
 
@@ -386,10 +429,13 @@ class PluginService:
             atomic_write_json(path, value)
         return {"status": value["status"]}
 
-    def dialogue_reply(self, text: str, conversation_id: str = "default"):
+    def dialogue_reply(self, text: str, conversation_id: str = "default", origin: str | None = None):
         if self.agent.provider.provider_name == "harness":
             import time
-            turn = self.call("dialogue_begin", {"text": text, "conversation_id": conversation(conversation_id), "execution_owner": "service"})
+            arguments = {"text": text, "conversation_id": conversation(conversation_id), "execution_owner": "service"}
+            if origin:
+                arguments["origin"] = origin
+            turn = self.call("dialogue_begin", arguments)
             turn_id = turn["turn_id"]
             worker_alive = bool(getattr(self, "dialogue_worker", None) and getattr(self.dialogue_worker, "thread", None) and self.dialogue_worker.thread.is_alive())
             if not worker_alive:
@@ -407,14 +453,19 @@ class PluginService:
 
         with self.agent.lock:
             self._require_no_turn()
-        return {"conversation_id": conversation(conversation_id), **self.agent.respond_to_user(text, conversation_id=conversation_id).to_dict()}
+        return {"conversation_id": conversation(conversation_id), **self.agent.dialogue.respond(text, conversation_id=conversation_id, origin=origin).to_dict()}
 
-    def stream(self, text: str, conversation_id: str = "default"):
+    def stream(self, text: str, conversation_id: str = "default", origin: str | None = None, *, web_batch=False):
         if self.agent.provider.provider_name == "harness":
             import time
             from .dialogue_service import DialogueStreamEvent, _chunks
-            turn = self.call("dialogue_begin", {"text": text, "conversation_id": conversation(conversation_id), "execution_owner": "service"})
-            yield DialogueStreamEvent("start", {"user": turn["user"]})
+            arguments = {"text": text, "conversation_id": conversation(conversation_id), "execution_owner": "service"}
+            if origin:
+                arguments["origin"] = origin
+            with self.agent.lock:
+                turn = self.dialogue_begin(**arguments, web_batch=web_batch)
+                self.structure_get()
+            yield DialogueStreamEvent("start", {"user": turn["user"], "batching": web_batch})
             turn_id = turn["turn_id"]
             worker_alive = bool(getattr(self, "dialogue_worker", None) and getattr(self.dialogue_worker, "thread", None) and self.dialogue_worker.thread.is_alive())
             if not worker_alive:
@@ -443,7 +494,7 @@ class PluginService:
             return
         with self.agent.lock:
             self._require_no_turn()
-        yield from self.agent.stream_to_user(text, conversation_id=conversation(conversation_id))
+        yield from self.agent.dialogue.stream(text, conversation_id=conversation(conversation_id), origin=origin)
 
 
 # One schema registry shared by all transports. Only explicit commands write.
@@ -455,6 +506,17 @@ STRING = {"type": "string"}
 NATIVE_RESULT = {"type": "object", "properties": {
     "name": STRING, "goal": STRING, "steps": {"type": "array", "items": STRING},
     "body": STRING, "reply": STRING,
+    "routing": {"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["continue", "select", "plan"]},
+        "activity_id": STRING, "reason": STRING}, "required": ["action", "reason"]},
+    "memory_preferences": {"type": "array", "maxItems": 3, "items": STRING,
+        "description": "Optional model A dialogue preference hypotheses supported by this user message."},
+    "memory_note": {**STRING, "description": "Optional model A reflection grounded in memory_source, only for plan or route."},
+    "experience": {"type": "object", "description": "Codex's reported experience of the activity.",
+        "properties": {"enjoyment": {"type": "number"}, "mood_valence": {"type": "number"},
+                       "fatigue": {"type": "number"}, "energy": {"type": "number"}, "emotion": STRING}},
+    "outcome": {"type": "object", "properties": {"status": STRING, "kind": STRING,
+        "reason": STRING, "evidence_refs": {"type": "array", "items": STRING}}},
     "activity_profile": {"type": "object", "description": "Optional profile for the proposed activity, including work or leisure.",
         "properties": {"mode": STRING, "effort": {"type": "number", "minimum": 0, "maximum": 1}}},
     "service_intent": {"type": "object", "properties": {"need": STRING, "expected_help": STRING,
@@ -468,14 +530,16 @@ NATIVE_RESULT = {"type": "object", "properties": {
         "items": {"type": "object", "properties": {"name": STRING, "content": STRING}, "required": ["name", "content"]}},
 }}
 TOOLS = {
-    "user_preferences": schema("Preview user preference imports; supply the returned review to commit the reviewed wording through this workspace's sole writer. Preserve inferred/confirmed status. Does not control lifecycle scheduling.",
-        {"entries": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object",
+    "user_preferences": schema("Write concise user preferences through the persona's memory writer. An authorized collection run supplies apply=true and keeps its evidence in its rollout. Manual imports can use the returned review.",
+        {"entries": {"type": "array", "minItems": 1, "items": {"type": "object",
             "properties": {"text": STRING, "sources": {"type": "array", "items": STRING},
-                           "category": STRING, "detail": STRING,
+                           "replaces": {"type": "array", "items": STRING},
+                           "category": STRING, "detail": STRING, "observed": STRING, "tier": STRING,
                            "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
                            "status": {"type": "string", "enum": ["inferred", "confirmed"]}},
-            "required": ["text", "sources", "status"], "additionalProperties": False}}, "review": STRING}, ("entries",)),
-    "user_preferences_get": schema("Read detailed user preferences and provenance in this persona workspace. Filter by query or page using next_offset. Inferred interests remain hypotheses.",
+            "required": ["text", "sources", "status"], "additionalProperties": False}}, "review": STRING,
+         "apply": {"type": "boolean"}, "revision": STRING, "expected_root": STRING}, ("entries",)),
+    "user_preferences_get": schema("Read this persona's stable user preferences. Filter by query or page using next_offset.",
         {"query": STRING, "offset": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 1, "maximum": 20}}),
     "execution_claim": schema("Claim due work for the existing host agent. Use its original model, tools and permissions; plugin does not execute the work.",
                               {"worker_id": STRING, "channel": STRING}, ("worker_id",)),
@@ -496,7 +560,7 @@ TOOLS = {
     "health": schema("Read provider and runner health."),
     "state": schema("Read activities, goals, schedule and recent facts."),
     "timeline": schema("Read immutable events.", {"limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
-    "dialogue_history": schema("Read one conversation.", {"conversation_id": STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
+    "dialogue_history": schema("Read one conversation.", {"conversation_id": STRING, "before": STRING, "limit": {"type": "integer", "minimum": 1, "maximum": 200}}),
     "memory_search": schema("Retrieve source-labelled memory; use conversation_id for isolated conversation evidence.",
                             {"query": STRING, "memory_type": STRING, "conversation_id": STRING}, ("query",)),
     "context_get": schema("Get self or isolated user context before model generation.", {"kind": STRING, "conversation_id": STRING, "query": STRING}),
@@ -508,9 +572,12 @@ TOOLS = {
                                 {"activity_id": STRING, "result": STRING}, ("activity_id", "result")),
     "heartbeat": schema("Advance time and event boundaries; does not execute external work.", {"at": STRING}),
     "dialogue_begin": schema("Record input and return concise context; host may commit or cancel a reply. Autonomous work is unaffected.",
-                             {"text": STRING, "conversation_id": STRING, "execution_owner": STRING}, ("text",)),
+                             {"text": STRING, "conversation_id": STRING, "execution_owner": STRING, "origin": STRING}, ("text",)),
     "dialogue_receive": schema("Receive an idempotent IM message into the independent dialogue channel.",
-                               {"source_id": STRING, "text": STRING, "conversation_id": STRING, "persona_id": STRING},
+                               {"source_id": STRING, "text": STRING, "conversation_id": STRING, "persona_id": STRING,
+                                "dispatch_receipt": {"type": "object", "additionalProperties": False,
+                                    "properties": {"source_id": STRING, "state": STRING, "thread_id": STRING},
+                                    "required": ["source_id", "state"]}},
                                ("source_id", "text", "conversation_id", "persona_id")),
     "dialogue_status": schema("Read a committed reply for an exact persona and conversation binding.",
                               {"turn_id": STRING, "conversation_id": STRING, "persona_id": STRING},
@@ -519,5 +586,5 @@ TOOLS = {
                               {"turn_id": STRING, "reply": STRING}, ("turn_id", "reply")),
     "dialogue_cancel": schema("Cancel a pending reply without controlling autonomous execution.", {"turn_id": STRING}, ("turn_id",)),
     "dialogue_reply": schema("Optional configured provider reply for Web UI; unavailable in harness mode.",
-                             {"text": STRING, "conversation_id": STRING}, ("text",)),
+                             {"text": STRING, "conversation_id": STRING, "origin": STRING}, ("text",)),
 }

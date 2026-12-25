@@ -79,12 +79,12 @@ class EvidenceTests(unittest.TestCase):
         result = cli('observe', 'apps', '--platform', 'ios', '--input', str(apps), '--output', str(report))
         self.assertEqual(result.returncode, 0, result.stderr)
         observations = json.loads(report.read_text(encoding='utf-8'))['observations']
-        user_memory = self.root / 'workspace/memory/user_core_memory.md'
+        user_memory = self.root / 'workspace/memory/core/user.md'
         user_memory.parent.mkdir(parents=True)
         user_memory.write_text('# User Core Memory\n<!-- core_memory schema_version:1 -->\n\n## Stable Preferences\nExisting\n\n## Communication Habits\nKeep\n', encoding='utf-8')
         original = user_memory.read_bytes()
         payload = json.dumps([{'text': '用户喜欢《鸣潮》。', 'sources': [observations[0]['id']]}])
-        common = ['--workspace', str(user_memory.parent.parent), '--evidence', str(report)]
+        common = ['--workspace', str(user_memory.parents[2]), '--evidence', str(report)]
         preview = cli('preview', *common, payload=payload)
         self.assertEqual(preview.returncode, 0, preview.stderr)
         review = json.loads(preview.stdout)['review']
